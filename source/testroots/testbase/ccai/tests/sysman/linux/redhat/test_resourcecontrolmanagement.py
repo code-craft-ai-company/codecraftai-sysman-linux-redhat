@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.resourcecontrolmanagement import (
     ResourceActionStatus,
     ResourceControlManager,
@@ -571,9 +572,7 @@ def test_set_properties_persistent_writes_dropin():
     )
     mkdir_args = ["mkdir", "-p", "/etc/systemd/system/nginx.service.d"]
     _seed(runner, args=mkdir_args, exit_code=0)
-    tee_args = [
-        "tee", "/etc/systemd/system/nginx.service.d/10-resource-control.conf",
-    ]
+    tee_args = atomic_write_command(path="/etc/systemd/system/nginx.service.d/10-resource-control.conf")
     _seed(runner, args=tee_args, exit_code=0)
     sm = _MockServiceManager()
     mgr = _make_manager(runner, sm=sm)
@@ -584,7 +583,7 @@ def test_set_properties_persistent_writes_dropin():
     testbase.assert_equal(result.status, ResourceActionStatus.SUCCESS)
     testbase.assert_equal(result.changed_keys, ["CPUQuota"])
     testbase.assert_equal(sm.reload_calls, 1)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("CPUQuota=50%" in tee_calls[0]["stdin"])
     return
@@ -625,9 +624,7 @@ def test_set_properties_persistent_never_invokes_systemctl_daemon_reload():
     )
     mkdir_args = ["mkdir", "-p", "/etc/systemd/system/nginx.service.d"]
     _seed(runner, args=mkdir_args, exit_code=0)
-    tee_args = [
-        "tee", "/etc/systemd/system/nginx.service.d/10-resource-control.conf",
-    ]
+    tee_args = atomic_write_command(path="/etc/systemd/system/nginx.service.d/10-resource-control.conf")
     _seed(runner, args=tee_args, exit_code=0)
     sm = _MockServiceManager()
     mgr = _make_manager(runner, sm=sm)
@@ -659,7 +656,7 @@ def test_set_properties_persistent_dry_run():
         unit="nginx.service", properties={"CPUQuota": "50%"},
     )
     testbase.assert_equal(result.status, ResourceActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     testbase.assert_equal(sm.reload_calls, 0)
     return
@@ -686,9 +683,7 @@ def test_remove_property_strips_directive_and_writes_back():
     )
     mkdir_args = ["mkdir", "-p", "/etc/systemd/system/nginx.service.d"]
     _seed(runner, args=mkdir_args, exit_code=0)
-    tee_args = [
-        "tee", "/etc/systemd/system/nginx.service.d/10-resource-control.conf",
-    ]
+    tee_args = atomic_write_command(path="/etc/systemd/system/nginx.service.d/10-resource-control.conf")
     _seed(runner, args=tee_args, exit_code=0)
     sm = _MockServiceManager()
     mgr = _make_manager(runner, sm=sm)
@@ -696,7 +691,7 @@ def test_remove_property_strips_directive_and_writes_back():
         unit="nginx.service", key="CPUQuota",
     )
     testbase.assert_equal(result.status, ResourceActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("CPUQuota" not in tee_calls[0]["stdin"])
     testbase.assert_true("MemoryMax=1G" in tee_calls[0]["stdin"])
@@ -789,7 +784,7 @@ def test_define_slice_writes_unit_file_and_reloads():
     )
     mkdir_args = ["mkdir", "-p", "/etc/systemd/system"]
     _seed(runner, args=mkdir_args, exit_code=0)
-    tee_args = ["tee", "/etc/systemd/system/workers.slice"]
+    tee_args = atomic_write_command(path="/etc/systemd/system/workers.slice")
     _seed(runner, args=tee_args, exit_code=0)
     sm = _MockServiceManager()
     mgr = _make_manager(runner, sm=sm)
@@ -802,7 +797,7 @@ def test_define_slice_writes_unit_file_and_reloads():
     )
     testbase.assert_equal(result.status, ResourceActionStatus.SUCCESS)
     testbase.assert_equal(sm.reload_calls, 1)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("[Slice]" in tee_calls[0]["stdin"])
     testbase.assert_true("CPUQuota=200%" in tee_calls[0]["stdin"])
@@ -841,7 +836,7 @@ def test_define_slice_auto_enable_calls_service_manager():
         exit_code=1, stdout="", stderr="", command=["cat"],
     )
     _seed(runner, args=["mkdir", "-p", "/etc/systemd/system"], exit_code=0)
-    _seed(runner, args=["tee", "/etc/systemd/system/workers.slice"], exit_code=0)
+    _seed(runner, args=atomic_write_command(path="/etc/systemd/system/workers.slice"), exit_code=0)
     sm = _MockServiceManager()
     mgr = _make_manager(runner, sm=sm)
     mgr.define_slice(
@@ -868,10 +863,7 @@ def test_set_slice_properties_uses_dropin_pattern():
     )
     _seed(
         runner,
-        args=[
-            "tee",
-            "/etc/systemd/system/workers.slice.d/10-resource-control.conf",
-        ],
+        args=atomic_write_command(path="/etc/systemd/system/workers.slice.d/10-resource-control.conf"),
         exit_code=0,
     )
     sm = _MockServiceManager()
@@ -880,7 +872,7 @@ def test_set_slice_properties_uses_dropin_pattern():
         name="workers", properties={"MemoryMax": "1G"},
     )
     testbase.assert_equal(result.status, ResourceActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("[Slice]" in tee_calls[0]["stdin"])
     testbase.assert_true("MemoryMax=1G" in tee_calls[0]["stdin"])
@@ -903,10 +895,7 @@ def test_attach_to_slice_writes_slice_directive():
     )
     _seed(
         runner,
-        args=[
-            "tee",
-            "/etc/systemd/system/nginx.service.d/10-resource-control.conf",
-        ],
+        args=atomic_write_command(path="/etc/systemd/system/nginx.service.d/10-resource-control.conf"),
         exit_code=0,
     )
     sm = _MockServiceManager()
@@ -915,7 +904,7 @@ def test_attach_to_slice_writes_slice_directive():
         unit="nginx.service", slice_name="workers",
     )
     testbase.assert_equal(result.status, ResourceActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("Slice=workers.slice" in tee_calls[0]["stdin"])
     return
@@ -1176,7 +1165,7 @@ def test_dry_run_sweep_does_not_invoke_mutating_commands():
     testbase.assert_equal(res_s.status, ResourceActionStatus.DRY_RUN)
 
     forbidden_args = [
-        ["tee"],
+        ["sh", "-c"],
         ["rm", "-f"],
         ["systemctl", "set-property"],
         ["systemd-run"],

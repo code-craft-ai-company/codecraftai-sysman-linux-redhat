@@ -116,7 +116,13 @@ so the device is reachable on the overlay.
    hostname=<name>, advertise_tags=<tags>, advertise_routes=<routes>,
    exit_node=<bool>, aspects=…)` THE SYSTEM SHALL invoke
    `systemctl enable --now tailscaled` (if not already running) followed by
-   `tailscale up --authkey=<key> --hostname=<name> …`.
+   `tailscale up --auth-key=file:<path> --hostname=<name> …`, where `<path>` is a
+   file inside a private directory created on the target with `mktemp -d`
+   (unelevated); the key is written to it on stdin and the file and directory are
+   removed after `tailscale up` returns.  When `mktemp -d` does not yield one
+   absolute path the key is passed as `--authkey=<key>` (visible in the target's
+   process list while the command runs).  The key is redacted in every returned
+   command.
 2. WHEN the coordinator calls `bring_up(provider=TWINGATE, …)` THE SYSTEM
    SHALL invoke `systemctl enable --now twingate-connector` after
    `configure` has written the token.

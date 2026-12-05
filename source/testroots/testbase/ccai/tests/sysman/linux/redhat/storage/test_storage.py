@@ -2,6 +2,7 @@
 
 import os
 import sqlite3
+import stat
 import tempfile
 import uuid
 
@@ -99,4 +100,36 @@ def test_json_multiple_entries():
         storage.log_command(_make_entry("id-{}".format(idx)))
     entries = storage.read_entries()
     testbase.assert_equal(len(entries), 3)
+    return
+
+
+def test_json_storage_creates_private_file():
+    """
+        MYT-281: a new JSON command log is readable by its owner only.
+    """
+    tmpdir = tempfile.mkdtemp()
+    path = os.path.join(tmpdir, "cmdlog.jsonl")
+    JSONStorage(path)
+    testbase.assert_true(os.path.exists(path))
+    if os.name == "posix":
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        testbase.assert_equal(mode & 0o077, 0)
+    return
+
+
+def test_sqlite_storage_creates_private_file():
+    """
+        MYT-281: a new SQLite command log is readable by its owner only.
+    """
+    tmpdir = tempfile.mkdtemp()
+    db_path = os.path.join(tmpdir, "cmdlog.db")
+    storage = SQLiteStorage(db_path)
+    try:
+        testbase.assert_true(os.path.exists(db_path))
+        if os.name == "posix":
+            mode = stat.S_IMODE(os.stat(db_path).st_mode)
+            testbase.assert_equal(mode & 0o077, 0)
+        storage.log_command(_make_entry("private-1"))
+    finally:
+        storage.close()
     return

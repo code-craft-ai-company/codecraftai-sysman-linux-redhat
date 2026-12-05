@@ -12,6 +12,7 @@ from ccai.sysman.linux.redhat.storagemanagement import (
     StorageActionStatus,
     StorageManager,
     StorageManagerConfig,
+    StorageQueryError,
 )
 
 
@@ -162,4 +163,91 @@ def test_list_pvs_parses_json_report():
     testbase.assert_equal(pvs[0].vg_name, "datavg")
     testbase.assert_equal(pvs[0].size_bytes, 10000)
     testbase.assert_equal(pvs[0].free_bytes, 5000)
+    return
+
+
+def test_create_filesystem_xfs_force_flag():
+    """
+        MYT-475: mkfs.xfs forces with ``-f`` (``-F`` is rejected).
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["mkfs.xfs"],
+    ))
+    sm = StorageManager(runner, StorageManagerConfig(elevated=True))
+    sm.create_filesystem("/dev/sdb1", "xfs", label="data", force=True)
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["mkfs.xfs", "-f", "-L", "data", "/dev/sdb1"],
+    )
+    return
+
+
+def test_create_filesystem_vfat_label_flag_and_no_force_flag():
+    """
+        MYT-475: mkfs.vfat labels with ``-n`` and has no force flag
+        (its ``-F`` takes the FAT size as an argument).
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["mkfs.vfat"],
+    ))
+    sm = StorageManager(runner, StorageManagerConfig(elevated=True))
+    sm.create_filesystem("/dev/sdb1", "vfat", label="EFI", force=True)
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["mkfs.vfat", "-n", "EFI", "/dev/sdb1"],
+    )
+    return
+
+
+def test_create_filesystem_ext4_force_flag_unchanged():
+    """
+        MYT-475: ext4 keeps ``-F``.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["mkfs.ext4"],
+    ))
+    sm = StorageManager(runner, StorageManagerConfig(elevated=True))
+    sm.create_filesystem("/dev/sdb1", "ext4", force=True)
+    testbase.assert_equal(
+        runner.calls[-1]["args"], ["mkfs.ext4", "-F", "/dev/sdb1"],
+    )
+    return
+
+
+def test_list_vgs_raises_on_failure():
+    """
+        MYT-619: a failed ``vgs`` is a query error, not "no volume
+        groups".
+    """
+    runner = _MockRunner()
+    runner.results[("vgs", "--units", "b", "--reportformat", "json")] = RunResult(
+        exit_code=5, stdout="",
+        stderr="WARNING: Running as a non-root user.", command=["vgs"],
+    )
+    sm = StorageManager(runner, StorageManagerConfig())
+    raised = False
+    try:
+        sm.list_vgs()
+    except StorageQueryError as err:
+        raised = True
+        testbase.assert_equal(err.exit_code, 5)
+    testbase.assert_true(raised)
+    return
+
+
+def test_list_lvs_raises_on_failure():
+    """
+        MYT-619: the same holds for ``lvs``.
+    """
+    runner = _MockRunner()
+    runner.results[("lvs", "--units", "b", "--reportformat", "json")] = RunResult(
+        exit_code=5, stdout="", stderr="permission denied", command=["lvs"],
+    )
+    sm = StorageManager(runner, StorageManagerConfig())
+    raised = False
+    try:
+        sm.list_lvs()
+    except StorageQueryError:
+        raised = True
+    testbase.assert_true(raised)
     return

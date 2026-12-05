@@ -204,6 +204,7 @@ Returned by `query_trust_state()`.
 class TrustStoreState:
     enabled: bool
     raw_status: str
+    supported: bool = True   # False on RHEL >= 7 (see Requirement 5.6)
 ```
 
 ---
@@ -254,7 +255,8 @@ runner's exit code: zero maps to `SUCCESS`, non-zero maps to `FAILED`.
 *For any* call to `query_trust_state()`, the command runner SHALL be invoked
 with `update-ca-trust check` every time; the result SHALL NOT be cached
 between calls. The returned `TrustStoreState.enabled` SHALL be derived purely
-from the parsed output of that invocation.
+from the parsed output of that invocation.  On RHEL >= 7 (Requirement 5.6) no
+`update-ca-trust` sub-command is run and `supported=False` is returned.
 
 **Validates: Requirements 5.3**
 
@@ -384,9 +386,10 @@ implemented.
 | Verify with untrusted chain | `openssl verify -untrusted <chain-path> <path>` |
 | Refresh consolidated store (default) | `update-ca-trust extract` |
 | Refresh consolidated store (bare) | `update-ca-trust` |
-| Enable trust store | `update-ca-trust enable` |
-| Disable trust store | `update-ca-trust disable` |
-| Query trust-store state | `update-ca-trust check` |
+| Enable trust store (RHEL 6 only) | `update-ca-trust enable` |
+| Disable trust store (RHEL 6 only) | `update-ca-trust disable` |
+| Query trust-store state (RHEL 6 only) | `update-ca-trust check` |
+| Detect RHEL 6 vs RHEL >= 7 | `cat /etc/os-release` (absent on RHEL 6; else `VERSION_ID` major) |
 | Install anchor (file write) | `IFileOperator.write_bytes("/etc/pki/ca-trust/source/anchors/<name>.pem", data, mode=0o644, owner="root", group="root", elevated=True)` |
 | Remove anchor (file remove) | `IFileOperator.remove("/etc/pki/ca-trust/source/anchors/<name>", elevated=True)` |
 | Install blocklist anchor (file write) | `IFileOperator.write_bytes("/etc/pki/ca-trust/source/blacklist/<name>.pem", data, mode=0o644, owner="root", group="root", elevated=True)` |
@@ -427,7 +430,9 @@ in `SKIPPED` without a write. Before removing an anchor, the manager checks
 existence via the file operator; an absent file results in `SKIPPED` without
 a remove. Before calling `update-ca-trust enable` or `update-ca-trust disable`,
 the manager calls `query_trust_state()` and returns `SKIPPED` when already in
-the desired state.
+the desired state.  On RHEL >= 7 those sub-commands do not exist: enable and
+disable return `FAILED` with `detail` `unsupported_on_rhel_7_or_later`
+without running anything.
 
 ---
 

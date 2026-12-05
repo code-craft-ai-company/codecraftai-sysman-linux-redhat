@@ -5,7 +5,8 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
-from ccai.sysman.linux.redhat.featurebase import ActionStatus
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
+from ccai.sysman.linux.redhat.featurebase import ActionStatus, FileReadError
 from ccai.sysman.linux.redhat.precisiontimemanagement import (
     PrecisionTimeManager,
     PrecisionTimeManagerConfig,
@@ -301,7 +302,7 @@ def test_set_directive_skipped_when_unchanged():
     )
     testbase.assert_equal(result.status, PtpActionStatus.SKIPPED)
     # No tee call should have been attempted.
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -318,7 +319,7 @@ def test_set_directive_writes_new_value_via_tee():
         section="global", key="domainNumber", value="24",
     )
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     payload = tee_calls[0]["stdin"]
     testbase.assert_true("domainNumber 24" in payload)
@@ -339,7 +340,7 @@ def test_set_directive_dry_run_does_not_invoke_tee():
         section="global", key="domainNumber", value="42",
     )
     testbase.assert_equal(result.status, PtpActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -365,7 +366,7 @@ def test_remove_directive_strips_line_via_tee():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.remove_directive(section="global", key="delay_mechanism")
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     payload = tee_calls[0]["stdin"]
     testbase.assert_true("delay_mechanism" not in payload)
@@ -386,7 +387,7 @@ def test_set_domain_writes_global_section():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_domain(domain_number=7)
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("domainNumber 7" in tee_calls[0]["stdin"])
     return
@@ -400,7 +401,7 @@ def test_set_transport_writes_global_section():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_transport(mode="UDPv4")
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("network_transport UDPv4" in tee_calls[0]["stdin"])
     return
 
@@ -413,7 +414,7 @@ def test_set_delay_mechanism_writes_global_section():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_delay_mechanism(mode="P2P")
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("delay_mechanism P2P" in tee_calls[0]["stdin"])
     return
 
@@ -431,7 +432,7 @@ def test_set_interfaces_adds_missing_interface_section():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_interfaces(interfaces=["eth0", "ens5f0"])
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     payload = tee_calls[0]["stdin"]
     testbase.assert_true("[eth0]" in payload)
     testbase.assert_true("[ens5f0]" in payload)
@@ -447,7 +448,7 @@ def test_set_interfaces_strips_stale_interface_section():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_interfaces(interfaces=["ens5f0"])
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     payload = tee_calls[0]["stdin"]
     testbase.assert_true("[eth0]" not in payload)
     testbase.assert_true("[ens5f0]" in payload)
@@ -465,7 +466,7 @@ def test_set_interfaces_skipped_when_already_matching():
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_interfaces(interfaces=["eth0"])
     testbase.assert_equal(result.status, PtpActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -482,7 +483,7 @@ def test_set_interfaces_applies_per_interface_overrides():
         interfaces=["eth0", "ens5f0"], per_interface=overrides,
     )
     testbase.assert_equal(result.status, PtpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     payload = tee_calls[0]["stdin"]
     testbase.assert_true("[ens5f0]" in payload)
     testbase.assert_true("logSyncInterval 0" in payload)
@@ -545,7 +546,7 @@ def test_set_ptp4l_options_writes_and_attaches_restart_notice():
     testbase.assert_true("restart" in result.detail)
     tee_calls = [
         c for c in runner.calls
-        if c["args"][:2] == ["tee", "/etc/sysconfig/ptp4l"]
+        if c["args"] == atomic_write_command(path="/etc/sysconfig/ptp4l")
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true('OPTIONS="-a -r"' in tee_calls[0]["stdin"])
@@ -801,9 +802,9 @@ def test_set_directive_failure_maps_to_failed_result():
         the captured exit code / stderr.
     """
     runner = _build_runner_with_conf(body=_PTP4L_CONF_BODY)
-    runner.results[("tee", "/etc/linuxptp/ptp4l.conf")] = RunResult(
+    runner.results[tuple(atomic_write_command(path="/etc/linuxptp/ptp4l.conf"))] = RunResult(
         exit_code=1, stdout="", stderr="permission denied",
-        command=["tee", "/etc/linuxptp/ptp4l.conf"],
+        command=atomic_write_command(path="/etc/linuxptp/ptp4l.conf"),
     )
     mgr = PrecisionTimeManager(runner=runner)
     result = mgr.set_directive(
@@ -812,4 +813,28 @@ def test_set_directive_failure_maps_to_failed_result():
     testbase.assert_equal(result.status, PtpActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "permission denied")
+    return
+
+
+def test_set_directive_raises_when_read_fails():
+    """
+        MYT-106: a failed read of ptp4l.conf (transport failure) must
+        not lead to a rewrite of the file from an empty baseline.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/linuxptp/ptp4l.conf")] = RunResult(
+        exit_code=-1, stdout="", stderr="",
+        command=["cat", "/etc/linuxptp/ptp4l.conf"],
+    )
+    mgr = PrecisionTimeManager(runner=runner)
+    raised = False
+    try:
+        mgr.set_directive(
+            section="global", key="domainNumber", value="24",
+        )
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
     return

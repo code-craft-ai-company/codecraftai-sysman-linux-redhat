@@ -11,8 +11,10 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.runners.models import RunResult
 
+from ccai.sysman.linux.redhat.featurebase import FileReadError
 from ccai.sysman.linux.redhat.encryptionmanagement import (
     CryptFormatSpec,
     CrypttabEntry,
@@ -1140,7 +1142,7 @@ def test_add_crypttab_entry_skipped_when_present():
     result = manager.add_crypttab_entry(entry=entry)
 
     testbase.assert_equal(result.status, EncryptionActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     return
 
@@ -1168,9 +1170,9 @@ def test_add_crypttab_entry_writes_via_tee():
     result = manager.add_crypttab_entry(entry=entry)
 
     testbase.assert_equal(result.status, EncryptionActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_equal(tee_calls[0]["args"], ["tee", _CRYPTTAB_PATH])
+    testbase.assert_equal(tee_calls[0]["args"], atomic_write_command(path=_CRYPTTAB_PATH))
     testbase.assert_true("cryptdata /dev/sdb1" in tee_calls[0]["stdin"])
     return
 
@@ -1187,7 +1189,7 @@ def test_remove_crypttab_entry_skipped_when_absent():
     result = manager.remove_crypttab_entry(name="cryptdata")
 
     testbase.assert_equal(result.status, EncryptionActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     return
 
@@ -1212,7 +1214,7 @@ def test_remove_crypttab_entry_writes_via_tee():
     result = manager.remove_crypttab_entry(name="cryptdata")
 
     testbase.assert_equal(result.status, EncryptionActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("cryptroot" in tee_calls[0]["stdin"])
     testbase.assert_true("cryptdata" not in tee_calls[0]["stdin"])
@@ -1245,7 +1247,7 @@ def test_update_crypttab_entry_replaces_in_place():
     result = manager.update_crypttab_entry(entry=new_entry)
 
     testbase.assert_equal(result.status, EncryptionActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("timeout=300" in tee_calls[0]["stdin"])
     testbase.assert_true("cryptroot" in tee_calls[0]["stdin"])
@@ -1561,4 +1563,57 @@ def test_render_crypttab_round_trips_through_parser():
     testbase.assert_true(parsed[0].keyfile is None)
     testbase.assert_equal(parsed[1].keyfile, "/var/keys/sdb1.key")
     testbase.assert_equal(parsed[1].options, ["luks", "timeout=180"])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-108: crypttab write verbs and a failed read
+# ----------------------------------------------------------------------
+
+
+def test_add_crypttab_entry_raises_when_read_fails():
+    """
+        A failed read of crypttab (transport failure, exit -1) raises
+        FileReadError; the file is not rewritten with a single entry.
+    """
+    runner = _MockRunner()
+    _seed_run(
+        runner=runner, args=["cat", _CRYPTTAB_PATH], exit_code=-1,
+    )
+    manager = EncryptionManager(runner, EncryptionManagerConfig(elevated=True))
+    entry = CrypttabEntry(
+        name="cryptdata",
+        device="UUID=ffff-0000",
+        keyfile=None,
+        options=["luks"],
+    )
+    raised = False
+    try:
+        manager.add_crypttab_entry(entry=entry)
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_add_crypttab_entry_reads_with_write_elevation():
+    """
+        crypttab is 0600 root: with ``elevated=True`` the read that
+        precedes the rewrite is elevated.
+    """
+    runner = _MockRunner()
+    _seed_crypttab(runner=runner, body="cryptroot UUID=abcd-1234 - luks\n")
+    manager = EncryptionManager(runner, EncryptionManagerConfig(elevated=True))
+    entry = CrypttabEntry(
+        name="cryptdata",
+        device="UUID=ffff-0000",
+        keyfile=None,
+        options=["luks"],
+    )
+    manager.add_crypttab_entry(entry=entry)
+    cat_calls = [c for c in runner.calls if c["args"] == ["cat", _CRYPTTAB_PATH]]
+    testbase.assert_true(len(cat_calls) >= 1)
+    testbase.assert_true(cat_calls[0]["elevated"])
     return

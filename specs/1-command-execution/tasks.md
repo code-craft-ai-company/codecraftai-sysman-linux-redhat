@@ -39,9 +39,10 @@ items (`[ ]`) identify remaining work.
 
 - [x] 7. Implement `run()` method
   - Returns dry-run result immediately when `config.dry_run=True`
-  - Validates `working_dir` exists when provided; returns failure without
-    invoking the runner if it does not
-  - Merges `env` with `os.environ` (caller-wins) when provided, else `None`
+  - Validates `working_dir` exists on the target (`test -d` through the
+    runner) when provided; returns failure without dispatching the command
+    if it does not
+  - Passes only the caller's `env` overrides to the runner, else `None`
   - Delegates to runner with all forwarded kwargs
   - Maps `RunResult` to `CommandResult`, injecting the default timeout
     message when the runner supplied empty `stderr` alongside `timed_out=True`
@@ -57,14 +58,10 @@ items (`[ ]`) identify remaining work.
   - _Requirements: 2_
 
 - [x] 9. Implement `run_script()` method
-  - Returns dry-run result immediately when `config.dry_run=True`; no file
-    created
-  - Writes script to `tempfile.NamedTemporaryFile(prefix="ccai_script_",
-    suffix=".sh", delete=False)`
-  - `chmod` temp file to `0o755`
-  - Invokes `run(["bash", tmpfile_path], ...)` forwarding all kwargs
-  - Deletes temp file in a `finally` block via `Path.unlink(missing_ok=True)`
-  - Returns the `CommandResult` from the inner `run()` call
+  - Returns dry-run result immediately when `config.dry_run=True`
+  - Dispatches `["bash", "-s"]` with the script on stdin (no temp file),
+    forwarding all kwargs
+  - Returns the resulting `CommandResult`
   - _Requirements: 3, 4, 5, 6, 7, 8_
 
 ## Unit Tests — Implemented
@@ -89,11 +86,13 @@ items (`[ ]`) identify remaining work.
   message
   - _Requirements: 6.2_ (`test_timeout_populates_default_message`)
 
-- [x] 15. Test `run()` — missing `working_dir` short-circuits before runner
-  - _Requirements: 4.3_ (`test_working_dir_missing_short_circuits`)
+- [x] 15. Test `run()` — `working_dir` missing on the target short-circuits
+  before the command is dispatched
+  - _Requirements: 4.3_ (`test_working_dir_missing_short_circuits`,
+    `test_working_dir_present_on_target_reaches_runner_as_cwd`)
 
-- [x] 16. Test `run()` — caller `env` merged with `os.environ`
-  - _Requirements: 5.1, 5.3_ (`test_env_merged_with_os_environ`)
+- [x] 16. Test `run()` — only the caller `env` overrides reach the runner
+  - _Requirements: 5.1, 5.3_ (`test_env_passes_only_caller_overrides`)
 
 - [x] 17. Test `run_sequence()` — empty list returns success with no runner
   invocations
@@ -115,12 +114,12 @@ items (`[ ]`) identify remaining work.
   invoke runner
   - _Requirements: 3.6_ (`test_dry_run_script_no_tempfile`)
 
-- [x] 22. Test `run_script()` — bash invocation on success with temp-file
-  cleanup
-  - _Requirements: 3.1, 3.2, 3.4_ (`test_script_executed_via_bash_and_cleaned_up`)
+- [x] 22. Test `run_script()` — `bash -s` with the script on stdin
+  - _Requirements: 3.1, 3.2, 3.4_ (`test_script_fed_to_bash_on_stdin`,
+    `test_script_does_not_write_a_controller_temp_file`)
 
-- [x] 23. Test `run_script()` — temp-file cleanup on script failure
-  - _Requirements: 3.3, 3.4_ (`test_script_tempfile_cleanup_on_failure`)
+- [x] 23. Test `run_script()` — failure mapping
+  - _Requirements: 3.3_ (`test_script_failure_maps_result`)
 
 ## Unit Tests — Gaps
 

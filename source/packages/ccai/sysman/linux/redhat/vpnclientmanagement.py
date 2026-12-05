@@ -19,7 +19,9 @@
 """
 
 import json
+import logging
 import os
+import posixpath
 
 from dataclasses import dataclass
 from typing import Dict, List, Optional
@@ -37,6 +39,8 @@ from ccai.sysman.common.vpnclientmanagerconfig import VPNClientManagerConfig
 from ccai.sysman.common.vpnclientqueryerror import VPNClientQueryError
 from ccai.sysman.common.vpnclientstatus import VPNClientStatus
 from ccai.sysman.common.vpnprovider import VPNProvider
+
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command
 
 
 # ---------------------------------------------------------------------------
@@ -61,6 +65,23 @@ _TWINGATE_SERVICE = "twingate-connector"
 
 _TAILSCALE_STATE_DIR = "/var/lib/tailscale"
 _TWINGATE_STATE_DIR = "/etc/twingate"
+# Mode of the Twingate connector configuration file (it holds tokens).
+_TWINGATE_CONFIG_MODE = "0600"
+
+# Tailscale auth key file route (the route codecraftai-interop uses, D36):
+# ``mktemp -d`` creates a directory only its owner can enter, the key is
+# written to a file inside it, ``tailscale up --auth-key=file:<path>``
+# reads it, and the file and the directory are removed afterwards.
+_MKTEMP = "mktemp"
+_RMDIR = "rmdir"
+_AUTHKEY_FILE_NAME = "authkey"
+_AUTHKEY_FILE_PREFIX = "file:"
+# Writes stdin to "$1" with no permissions for group or others.  ``cat``
+# (unlike ``tee``) does not echo the key to stdout.
+_AUTHKEY_WRITE_SCRIPT = 'umask 077 && cat > "$1"'
+_AUTHKEY_WRITE_ARGV0 = "ccai-authkey-write"
+
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass
@@ -303,7 +324,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
         release: Optional[str] = None,
     ) -> VPNActionResult:
         """
-            Write the Tailscale ``.repo`` file via ``tee``.
+            Write the Tailscale ``.repo`` file via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param channel: Tailscale release channel for the repo URL.
             :param aspects: Behaviour controls forwarded to the runner.
@@ -322,10 +343,13 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             release = self._config.tailscale_release
 
         repo_path = self._config.tailscale_repo_path
+        # The repodata lives under the architecture directory, so the
+        # baseurl ends in dnf's ``$basearch`` variable (as the vendor's
+        # own tailscale.repo does).
         baseurl_lines = [
-            "[tailscale-stable]",
-            "name=Tailscale stable",
-            "baseurl=https://pkgs.tailscale.com/{}/{}/{}/".format(
+            "[tailscale-{}]".format(channel),
+            "name=Tailscale {}".format(channel),
+            "baseurl=https://pkgs.tailscale.com/{}/{}/{}/$basearch".format(
                 channel, distro, release,
             ),
             "enabled=1",
@@ -337,7 +361,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             ),
         ]
         body = "\n".join(baseurl_lines) + "\n"
-        command = ["tee", repo_path]
+        command = atomic_write_command(path=repo_path)
 
         run_elevated = self._should_elevate(kind=VERB_KIND_WRITE)
         run_result = self._runner.run(
@@ -368,7 +392,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
         aspects: Aspects,
     ) -> VPNActionResult:
         """
-            Write the Twingate ``.repo`` file via ``tee``.
+            Write the Twingate ``.repo`` file via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param aspects: Behaviour controls forwarded to the runner.
 
@@ -386,7 +410,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             "gpgkey=https://packages.twingate.com/rpm/gpg.key",
         ]
         body = "\n".join(lines) + "\n"
-        command = ["tee", repo_path]
+        command = atomic_write_command(path=repo_path)
 
         run_elevated = self._should_elevate(kind=VERB_KIND_WRITE)
         run_result = self._runner.run(
@@ -415,15 +439,17 @@ class RedHatVPNClientManager(VPNClientManagementBase):
         self,
         *,
         path: str,
+        elevated: bool = False,
     ) -> Optional[str]:
         """
             Read a file's contents via the runner.
 
             :param path: File path on the target.
+            :param elevated: Whether to read with elevation.
 
             :returns: File contents on success, ``None`` on failure.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
+        run_result = self._runner.run(["cat", path], elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
@@ -614,7 +640,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
 
             Tailscale has no on-disk configure step on RHEL — returns
             ``SKIPPED``. Twingate renders ``/etc/twingate/connector.conf``
-            via ``tee``.
+            via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param provider: Target provider.
             :param settings: Provider-specific key/value settings.
@@ -650,7 +676,7 @@ class RedHatVPNClientManager(VPNClientManagementBase):
 
         rendered_body = _render_twingate_conf(settings=settings_local)
         config_path = self._config.twingate_config_path
-        command = ["tee", config_path]
+        command = atomic_write_command(path=config_path)
 
         dry_result = self._short_circuit_dry_run(
             provider=VPNProvider.TWINGATE,
@@ -661,7 +687,11 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             rtnval = dry_result
             return rtnval
 
-        existing = self._read_file(path=config_path)
+        run_elevated = self._should_elevate(kind=VERB_KIND_WRITE)
+
+        # The file holds the connector tokens and is kept 0600, so it
+        # is read back with the same elevation it is written with.
+        existing = self._read_file(path=config_path, elevated=run_elevated)
         if existing is not None and existing == rendered_body:
             rtnval = VPNActionResult(
                 status=VPNActionStatus.SKIPPED,
@@ -674,7 +704,31 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             )
             return rtnval
 
-        run_elevated = self._should_elevate(kind=VERB_KIND_WRITE)
+        # Restrict the file BEFORE the tokens are written: the atomic
+        # write gives the new file the mode of the file it replaces, and
+        # a file it creates gets the default umask (world-readable).
+        if existing is None:
+            restrict_command = [
+                "install", "-m", _TWINGATE_CONFIG_MODE, "/dev/null", config_path,
+            ]
+        else:
+            restrict_command = ["chmod", _TWINGATE_CONFIG_MODE, config_path]
+        restrict_result = self._runner.run(
+            restrict_command,
+            elevated=run_elevated,
+        )
+        if restrict_result.exit_code != 0:
+            rtnval = VPNActionResult(
+                status=VPNActionStatus.FAILED,
+                provider=VPNProvider.TWINGATE,
+                detail="configure_twingate:restrict_failed:{}".format(config_path),
+                exit_code=restrict_result.exit_code,
+                stdout=restrict_result.stdout,
+                stderr=restrict_result.stderr,
+                command=list(restrict_command),
+            )
+            return rtnval
+
         run_result = self._runner.run(
             command,
             elevated=run_elevated,
@@ -685,12 +739,14 @@ class RedHatVPNClientManager(VPNClientManagementBase):
         else:
             mapped_status = VPNActionStatus.FAILED
 
+        # The write's stdout is never copied onto the result (a ``tee``
+        # based write used to echo the tokens there).
         rtnval = VPNActionResult(
             status=mapped_status,
             provider=VPNProvider.TWINGATE,
             detail="configure_twingate:{}".format(config_path),
             exit_code=run_result.exit_code,
-            stdout=run_result.stdout,
+            stdout=None,
             stderr=run_result.stderr,
             command=list(command),
         )
@@ -790,20 +846,37 @@ class RedHatVPNClientManager(VPNClientManagementBase):
         """
             Tailscale-specific bring-up.
 
+            How the auth key reaches ``tailscale up`` (the route
+            codecraftai-interop's Tailscale client uses):
+
+            * The runner creates a directory with ``mktemp -d``, which
+              only its owner can enter, the key is written (on stdin) to
+              a file inside it, and ``tailscale up`` is given
+              ``--auth-key=file:<path>``.  The file and the directory
+              are removed after ``tailscale up`` returns or raises.
+              ``mktemp`` and the write run without elevation so the
+              directory belongs to the runner's account; an elevated
+              ``tailscale up`` can still read the file.  This needs a
+              ``tailscale`` whose ``--auth-key`` accepts the ``file:``
+              form.
+            * Where ``mktemp -d`` does not exit 0 and print one
+              absolute path, the key is passed on the command line as
+              ``--authkey=<key>``; it is then visible in the target's
+              process list while the command runs.
+
+            The key is redacted in every returned ``command``.
+
             :returns: A :class:`VPNActionResult` describing the outcome.
         """
-        # Build the tailscale-up argv.
-        up_command: List[str] = ["tailscale", "up", "--authkey={}".format(authkey)]
-        if hostname is not None and len(hostname) > 0:
-            up_command.append("--hostname={}".format(hostname))
-        if advertise_tags is not None and len(advertise_tags) > 0:
-            tags_joined = ",".join(advertise_tags)
-            up_command.append("--advertise-tags={}".format(tags_joined))
-        if advertise_routes is not None and len(advertise_routes) > 0:
-            routes_joined = ",".join(advertise_routes)
-            up_command.append("--advertise-routes={}".format(routes_joined))
-        if exit_node is True:
-            up_command.append("--advertise-exit-node")
+        # The argv form, used for dry-run / SKIPPED reporting and as the
+        # fallback when no private key file can be created.
+        up_command = _compose_tailscale_up_argv(
+            authkey_argument="--authkey={}".format(authkey),
+            hostname=hostname,
+            advertise_tags=advertise_tags,
+            advertise_routes=advertise_routes,
+            exit_node=exit_node,
+        )
 
         dry_result = self._short_circuit_dry_run(
             provider=VPNProvider.TAILSCALE,
@@ -848,14 +921,133 @@ class RedHatVPNClientManager(VPNClientManagementBase):
             return rtnval
 
         # Now run tailscale up.
-        up_result = self._dispatch_write(
-            provider=VPNProvider.TAILSCALE,
-            command=up_command,
-            detail="bring_up_tailscale",
-            aspects=aspects,
-        )
+        authkey_file = self._create_authkey_file_path(aspects=aspects)
+        if authkey_file is None:
+            up_result = self._dispatch_write(
+                provider=VPNProvider.TAILSCALE,
+                command=up_command,
+                detail="bring_up_tailscale",
+                aspects=aspects,
+            )
+        else:
+            file_up_command = _compose_tailscale_up_argv(
+                authkey_argument="--auth-key={}{}".format(
+                    _AUTHKEY_FILE_PREFIX, authkey_file,
+                ),
+                hostname=hostname,
+                advertise_tags=advertise_tags,
+                advertise_routes=advertise_routes,
+                exit_node=exit_node,
+            )
+            # No 'except' here: the 'finally' only removes the key file,
+            # every exception still reaches the caller.
+            try:
+                write_command = [
+                    "sh", "-c", _AUTHKEY_WRITE_SCRIPT, _AUTHKEY_WRITE_ARGV0,
+                    authkey_file,
+                ]
+                write_result = self._runner.run(
+                    write_command,
+                    elevated=False,
+                    stdin=authkey,
+                    timeout=aspects.connection_timeout,
+                )
+                if write_result.exit_code != 0:
+                    up_result = VPNActionResult(
+                        status=VPNActionStatus.FAILED,
+                        provider=VPNProvider.TAILSCALE,
+                        detail="bring_up_tailscale:authkey_file_write_failed",
+                        exit_code=write_result.exit_code,
+                        stdout=write_result.stdout,
+                        stderr=write_result.stderr,
+                        command=write_command,
+                    )
+                else:
+                    up_result = self._dispatch_write(
+                        provider=VPNProvider.TAILSCALE,
+                        command=file_up_command,
+                        detail="bring_up_tailscale",
+                        aspects=aspects,
+                    )
+            finally:
+                self._remove_authkey_file(
+                    authkey_file=authkey_file, aspects=aspects,
+                )
         rtnval = up_result
         return rtnval
+
+    def _create_authkey_file_path(self, *, aspects: Aspects) -> Optional[str]:
+        """
+            Create a directory that only its owner can enter on the
+            target with ``mktemp -d`` and return the path of the auth
+            key file to write inside it.
+
+            ``mktemp -d`` creates the directory with no permissions for
+            group or others whatever the umask is.  It runs without
+            elevation so the key can be written into it without
+            elevation; an elevated ``tailscale up`` can still read it.
+
+            :param aspects: Behaviour controls forwarded to the runner.
+
+            :returns: The path of the auth key file to write, or
+                      ``None`` when ``mktemp -d`` does not exit 0 and
+                      print one absolute path (the key is then passed on
+                      the command line).
+        """
+        rtnval: Optional[str] = None
+
+        run_result = self._runner.run(
+            [_MKTEMP, "-d"],
+            elevated=False,
+            timeout=aspects.connection_timeout,
+        )
+        if run_result.exit_code == 0 and run_result.stdout is not None:
+            private_dir = run_result.stdout.strip()
+            if private_dir.startswith("/") and len(private_dir.splitlines()) == 1:
+                rtnval = posixpath.join(private_dir, _AUTHKEY_FILE_NAME)
+
+        if rtnval is None:
+            LOGGER.info(
+                "No private auth key file could be created on the target; "
+                "the auth key is passed to 'tailscale up' on the command line."
+            )
+
+        return rtnval
+
+    def _remove_authkey_file(self, *, authkey_file: str, aspects: Aspects) -> None:
+        """
+            Remove the auth key file and the private directory created
+            for it by :meth:`_create_authkey_file_path`.
+
+            :param authkey_file: The path :meth:`_create_authkey_file_path`
+                                 returned.
+            :param aspects: Behaviour controls forwarded to the runner.
+
+            :returns: ``None``.
+        """
+        rm_result = self._runner.run(
+            ["rm", "-f", "--", authkey_file],
+            elevated=False,
+            timeout=aspects.connection_timeout,
+        )
+        if rm_result.exit_code != 0:
+            LOGGER.warning(
+                "The auth key file %r could not be removed (exit code %r).",
+                authkey_file, rm_result.exit_code,
+            )
+
+        private_dir = posixpath.dirname(authkey_file)
+        rmdir_result = self._runner.run(
+            [_RMDIR, "--", private_dir],
+            elevated=False,
+            timeout=aspects.connection_timeout,
+        )
+        if rmdir_result.exit_code != 0:
+            LOGGER.warning(
+                "The private auth key directory %r could not be removed (exit code %r).",
+                private_dir, rmdir_result.exit_code,
+            )
+        return
 
     def _bring_up_twingate(
         self,
@@ -1234,6 +1426,40 @@ def _render_twingate_conf(*, settings: Dict[str, str]) -> str:
 
     body = "\n".join(lines) + "\n"
     return body
+
+
+def _compose_tailscale_up_argv(
+    *,
+    authkey_argument: str,
+    hostname: Optional[str],
+    advertise_tags: Optional[List[str]],
+    advertise_routes: Optional[List[str]],
+    exit_node: bool,
+) -> List[str]:
+    """
+        Compose the ``tailscale up`` argv.
+
+        :param authkey_argument: ``--authkey=<key>`` or
+                                 ``--auth-key=file:<path>``.
+        :param hostname: Hostname to register, or ``None``.
+        :param advertise_tags: Tags to advertise, or ``None``.
+        :param advertise_routes: Subnets to advertise, or ``None``.
+        :param exit_node: Whether to act as an exit node.
+
+        :returns: The argv as a new list.
+    """
+    up_command: List[str] = ["tailscale", "up", authkey_argument]
+    if hostname is not None and len(hostname) > 0:
+        up_command.append("--hostname={}".format(hostname))
+    if advertise_tags is not None and len(advertise_tags) > 0:
+        tags_joined = ",".join(advertise_tags)
+        up_command.append("--advertise-tags={}".format(tags_joined))
+    if advertise_routes is not None and len(advertise_routes) > 0:
+        routes_joined = ",".join(advertise_routes)
+        up_command.append("--advertise-routes={}".format(routes_joined))
+    if exit_node is True:
+        up_command.append("--advertise-exit-node")
+    return up_command
 
 
 def _parse_tailscale_status_json(

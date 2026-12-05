@@ -2,7 +2,6 @@
 
 from dataclasses import dataclass, field
 from typing import Callable, Optional
-from unittest import mock
 
 from ccai import testbase
 
@@ -14,6 +13,7 @@ from ccai.sysman.linux.redhat.packagemanagement import (
     PackageQueryError,
 )
 from ccai.sysman.linux.redhat.runners.models import RunResult
+from ccai.sysman.linux.redhat.runners.ssh import SSHCommandRunner
 
 
 @dataclass
@@ -300,9 +300,14 @@ def test_list_updates_unexpected_exit_code_raises():
 
 def test_install_local_missing_file_raises():
     """
-        install_local() must raise for a file that does not exist on disk.
+        install_local() must raise for a file that does not exist on the
+        target: ``test -f`` through the runner exits 1 (MYT-471 / D38:
+        the probe runs on the target for every runner).
     """
     runner = _MockRunner()
+    runner.results[("test", "-f", "/definitely/not/a/real/file.rpm")] = RunResult(
+        exit_code=1, stdout="", stderr="", command=["test"],
+    )
     pm = PackageManager(runner, PackageManagerConfig())
     raised = False
     try:
@@ -310,6 +315,26 @@ def test_install_local_missing_file_raises():
     except PackageFileNotFoundError:
         raised = True
     testbase.assert_true(raised)
+    dnf_calls = [c for c in runner.calls if c["args"][0] == "dnf"]
+    testbase.assert_equal(dnf_calls, [])
+    return
+
+
+def test_install_local_probes_target_with_any_runner():
+    """
+        MYT-471: a runner that is neither the local nor the SSH runner
+        still has the file probed on its target; a path that does not
+        exist on the controller is installed when ``test -f`` finds it.
+    """
+    runner = _MockRunner()
+    pm = PackageManager(runner, PackageManagerConfig(elevated=True))
+    result = pm.install_local("/definitely/not/a/local/file.rpm")
+    testbase.assert_equal(result.status, PackageActionStatus.SUCCESS)
+    testbase.assert_equal(
+        runner.calls[0]["args"],
+        ["test", "-f", "/definitely/not/a/local/file.rpm"],
+    )
+    testbase.assert_true(runner.calls[0]["elevated"])
     return
 
 
@@ -321,11 +346,7 @@ def test_install_local_invokes_dnf_install_with_filepath():
         exit_code=0, stdout="", stderr="", command=["dnf"]
     ))
     pm = PackageManager(runner, PackageManagerConfig(elevated=True))
-    with mock.patch(
-        "ccai.sysman.linux.redhat.packagemanagement.Path.exists",
-        return_value=True,
-    ):
-        result = pm.install_local("/tmp/pkg.rpm")
+    result = pm.install_local("/tmp/pkg.rpm")
     testbase.assert_equal(result.status, PackageActionStatus.SUCCESS)
     testbase.assert_equal(
         runner.calls[-1]["args"], ["dnf", "install", "-y", "/tmp/pkg.rpm"]
@@ -403,4 +424,113 @@ def test_group_remove_dry_run():
     result = pm.group_remove("Web Server")
     testbase.assert_equal(result.status, PackageActionStatus.DRY_RUN)
     testbase.assert_equal(runner.calls, [])
+    return
+
+
+class _FakeSshRunner(SSHCommandRunner):
+    """
+        An SSHCommandRunner that never connects: ``run`` records the
+        call and answers from a small script.  Used to exercise the
+        code paths that depend on the runner being remote.
+    """
+
+    def __init__(self, *, probe_exit_code: int = 0) -> None:
+        # Deliberately no super().__init__(): no connection is set up.
+        self.calls: list = []
+        self._probe_exit_code = probe_exit_code
+        return
+
+    def run(
+        self,
+        args,
+        *,
+        elevated=False,
+        cwd=None,
+        env=None,
+        timeout=None,
+        on_output=None,
+        on_error=None,
+        capture_output=True,
+        stdin=None,
+    ) -> RunResult:
+        self.calls.append({
+            "args": list(args), "elevated": elevated, "stdin": stdin,
+        })
+        exit_code = 0
+        if list(args[:2]) == ["test", "-f"]:
+            exit_code = self._probe_exit_code
+        return RunResult(
+            exit_code=exit_code, stdout="", stderr="", command=list(args),
+        )
+
+
+def test_install_local_probes_target_with_ssh_runner():
+    """
+        MYT-471: with the SSH runner the RPM lives on the target; a
+        path that does not exist on the controller is still installed
+        when ``test -f`` finds it on the target.
+    """
+    runner = _FakeSshRunner(probe_exit_code=0)
+    pm = PackageManager(runner, PackageManagerConfig(elevated=True))
+    result = pm.install_local("/definitely/not/a/local/file.rpm")
+    testbase.assert_equal(result.status, PackageActionStatus.SUCCESS)
+    testbase.assert_equal(
+        runner.calls[0]["args"],
+        ["test", "-f", "/definitely/not/a/local/file.rpm"],
+    )
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["dnf", "install", "-y", "/definitely/not/a/local/file.rpm"],
+    )
+    return
+
+
+def test_install_local_raises_when_missing_on_ssh_target():
+    """
+        MYT-471: a file that is missing on the target raises and dnf
+        is not dispatched.
+    """
+    runner = _FakeSshRunner(probe_exit_code=1)
+    pm = PackageManager(runner, PackageManagerConfig(elevated=True))
+    raised = False
+    try:
+        pm.install_local("/srv/rpms/missing.rpm")
+    except PackageFileNotFoundError:
+        raised = True
+    testbase.assert_true(raised)
+    dnf_calls = [c for c in runner.calls if c["args"][0] == "dnf"]
+    testbase.assert_equal(len(dnf_calls), 0)
+    return
+
+
+def test_hold_not_skipped_when_only_prefix_named_package_is_locked():
+    """
+        MYT-472: a lock on python3-libs is not a lock on python3.
+    """
+    runner = _MockRunner()
+    runner.results[("dnf", "versionlock", "list")] = RunResult(
+        exit_code=0, stdout="python3-libs-0:3.9.18-3.el9.*\n", stderr="",
+        command=["dnf"],
+    )
+    pm = PackageManager(runner, PackageManagerConfig(elevated=True))
+    result = pm.hold("python3")
+    testbase.assert_equal(result.status, PackageActionStatus.SUCCESS)
+    testbase.assert_equal(
+        runner.calls[-1]["args"], ["dnf", "versionlock", "add", "python3"],
+    )
+    return
+
+
+def test_hold_skipped_for_exact_name_with_epoch():
+    """
+        MYT-472: an entry with an epoch still matches its own name.
+    """
+    runner = _MockRunner()
+    runner.results[("dnf", "versionlock", "list")] = RunResult(
+        exit_code=0, stdout="python3-libs-0:3.9.18-3.el9.*\n", stderr="",
+        command=["dnf"],
+    )
+    pm = PackageManager(runner, PackageManagerConfig())
+    result = pm.hold("python3-libs")
+    testbase.assert_equal(result.status, PackageActionStatus.SKIPPED)
     return

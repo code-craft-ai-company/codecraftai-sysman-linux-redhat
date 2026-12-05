@@ -13,6 +13,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.certificatetrustmanagement import (
     CertificateTrustManager,
     CertificateTrustManagerConfig,
@@ -267,11 +268,11 @@ def test_install_anchor_writes_via_tee():
     testbase.assert_equal(
         result.path, "{}/foo.pem".format(_ANCHORS_DIR),
     )
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(
         tee_calls[0]["args"],
-        ["tee", "{}/foo.pem".format(_ANCHORS_DIR)],
+        atomic_write_command(path="{}/foo.pem".format(_ANCHORS_DIR)),
     )
     testbase.assert_equal(tee_calls[0]["stdin"], _foo_pem())
     testbase.assert_equal(tee_calls[0]["elevated"], True)
@@ -306,7 +307,7 @@ def test_install_anchor_skipped_when_identical_content():
     )
 
     testbase.assert_equal(result.status, CertTrustActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     testbase.assert_equal(result.sha256_fingerprint, _foo_fp())
     return
@@ -343,9 +344,9 @@ def test_install_anchor_dry_run_short_circuits():
     testbase.assert_equal(result.status, CertTrustActionStatus.DRY_RUN)
     testbase.assert_equal(
         result.command,
-        ["tee", "{}/foo.pem".format(_ANCHORS_DIR)],
+        atomic_write_command(path="{}/foo.pem".format(_ANCHORS_DIR)),
     )
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     return
 
@@ -376,7 +377,7 @@ def test_install_anchor_invalid_pem_returns_failed():
     )
 
     testbase.assert_equal(result.status, CertTrustActionStatus.FAILED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     testbase.assert_true(result.error is not None)
     return
@@ -403,7 +404,7 @@ def test_install_anchor_missing_source_returns_failed():
     )
 
     testbase.assert_equal(result.status, CertTrustActionStatus.FAILED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     openssl_calls = [c for c in runner.calls if c["args"][0] == "openssl"]
     testbase.assert_equal(openssl_calls, [])
@@ -425,9 +426,7 @@ def test_install_anchor_failed_tee_surfaces_stderr():
         "cat", "{}/foo.pem".format(_ANCHORS_DIR),
     )] = RunResult(exit_code=1, stdout="", stderr="", command=["cat"])
     _seed_openssl_validate_ok(runner=runner, path="/tmp/foo.pem")
-    runner.results[(
-        "tee", "{}/foo.pem".format(_ANCHORS_DIR),
-    )] = RunResult(
+    runner.results[tuple(atomic_write_command(path="{}/foo.pem".format(_ANCHORS_DIR)))] = RunResult(
         exit_code=1, stdout="",
         stderr="permission denied", command=["tee"],
     )
@@ -565,11 +564,11 @@ def test_install_blocklist_anchor_writes_to_blacklist_dir():
     )
 
     testbase.assert_equal(result.status, CertTrustActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(
         tee_calls[0]["args"],
-        ["tee", "{}/bar.pem".format(_BLOCKLIST_DIR)],
+        atomic_write_command(path="{}/bar.pem".format(_BLOCKLIST_DIR)),
     )
     return
 
@@ -717,6 +716,35 @@ def _seed_trust_check(
     return
 
 
+def _seed_os_release(
+    *,
+    runner: _MockRunner,
+    version_id: Optional[str],
+) -> None:
+    """
+        Seed ``cat /etc/os-release``.  ``version_id=None`` seeds an
+        absent file, as on RHEL 6 (MYT-615 / D38: the ``update-ca-trust
+        enable|disable|check`` sub-commands exist only there).
+    """
+    if version_id is None:
+        result = RunResult(
+            exit_code=1, stdout="",
+            stderr="cat: /etc/os-release: No such file or directory",
+            command=["cat", "/etc/os-release"],
+        )
+    else:
+        result = RunResult(
+            exit_code=0,
+            stdout='NAME="Red Hat Enterprise Linux"\nID="rhel"\nVERSION_ID="{}"\n'.format(
+                version_id,
+            ),
+            stderr="",
+            command=["cat", "/etc/os-release"],
+        )
+    runner.results[("cat", "/etc/os-release")] = result
+    return
+
+
 def test_query_trust_state_returns_enabled_state():
     """
         query_trust_state() reports enabled=True when ``check`` does not
@@ -724,6 +752,7 @@ def test_query_trust_state_returns_enabled_state():
     """
     runner = _MockRunner()
     _seed_trust_check(runner=runner, enabled=True)
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(),
     )
@@ -741,6 +770,7 @@ def test_query_trust_state_returns_disabled_state():
     """
     runner = _MockRunner()
     _seed_trust_check(runner=runner, enabled=False)
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(),
     )
@@ -762,6 +792,7 @@ def test_query_trust_state_failure_raises():
         exit_code=1, stdout="", stderr="boom",
         command=["update-ca-trust", "check"],
     )
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(),
     )
@@ -785,6 +816,7 @@ def test_enable_trust_store_invokes_enable_when_disabled():
     ))
     _seed_trust_check(runner=runner, enabled=False)
 
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(elevated=True),
     )
@@ -807,6 +839,7 @@ def test_enable_trust_store_skipped_when_already_enabled():
     """
     runner = _MockRunner()
     _seed_trust_check(runner=runner, enabled=True)
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(elevated=True),
     )
@@ -831,6 +864,7 @@ def test_disable_trust_store_invokes_disable_when_enabled():
     ))
     _seed_trust_check(runner=runner, enabled=True)
 
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(elevated=True),
     )
@@ -853,6 +887,7 @@ def test_disable_trust_store_skipped_when_already_disabled():
     """
     runner = _MockRunner()
     _seed_trust_check(runner=runner, enabled=False)
+    _seed_os_release(runner=runner, version_id=None)
     manager = CertificateTrustManager(
         runner, CertificateTrustManagerConfig(),
     )
@@ -864,6 +899,53 @@ def test_disable_trust_store_skipped_when_already_disabled():
         if c["args"] == ["update-ca-trust", "disable"]
     ]
     testbase.assert_equal(disable_calls, [])
+    return
+
+
+def test_query_trust_state_not_supported_on_rhel9():
+    """
+        MYT-615: on RHEL >= 7 ``update-ca-trust check`` does not exist;
+        query_trust_state() runs nothing and reports supported=False
+        (the consolidated store is always in effect).
+    """
+    runner = _MockRunner()
+    _seed_os_release(runner=runner, version_id="9.4")
+    manager = CertificateTrustManager(
+        runner, CertificateTrustManagerConfig(),
+    )
+    state = manager.query_trust_state()
+
+    testbase.assert_equal(state.supported, False)
+    testbase.assert_equal(state.enabled, True)
+    update_calls = [
+        c for c in runner.calls if c["args"][0] == "update-ca-trust"
+    ]
+    testbase.assert_equal(update_calls, [])
+    return
+
+
+def test_enable_and_disable_trust_store_not_supported_on_rhel7():
+    """
+        MYT-615: on RHEL >= 7 enable/disable return FAILED with the
+        stable ``unsupported_on_rhel_7_or_later`` token and dispatch no
+        ``update-ca-trust`` sub-command.
+    """
+    runner = _MockRunner()
+    _seed_os_release(runner=runner, version_id="7.9")
+    manager = CertificateTrustManager(
+        runner, CertificateTrustManagerConfig(elevated=True),
+    )
+    enable_result = manager.enable_trust_store()
+    disable_result = manager.disable_trust_store()
+
+    for result in (enable_result, disable_result):
+        testbase.assert_equal(result.status, CertTrustActionStatus.FAILED)
+        testbase.assert_equal(result.detail, "unsupported_on_rhel_7_or_later")
+        testbase.assert_true(result.error is not None)
+    update_calls = [
+        c for c in runner.calls if c["args"][0] == "update-ca-trust"
+    ]
+    testbase.assert_equal(update_calls, [])
     return
 
 
@@ -1242,7 +1324,7 @@ def test_writes_pass_elevated_true_when_configured():
     )
     manager.install_anchor(name="foo", source_path="/tmp/foo.pem")
 
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(tee_calls[0]["elevated"], True)
 

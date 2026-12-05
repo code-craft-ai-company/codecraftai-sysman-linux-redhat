@@ -76,13 +76,19 @@ class ServiceQueryError(Exception):
 _SYSTEMCTL = "systemctl"
 _JOURNALCTL = "journalctl"
 
+# The states ``systemctl is-active`` / ``is-enabled`` document, plus
+# ``not-found`` for a unit systemd does not know.
+_STATE_NOT_FOUND = "not-found"
+
 _VALID_ACTIVE_STATES = {
     "active", "inactive", "failed", "activating", "deactivating",
-    "reloading", "not-found",
+    "reloading", "maintenance", "unknown", _STATE_NOT_FOUND,
 }
 _VALID_ENABLED_STATES = {
     "enabled", "disabled", "masked", "static", "alias",
-    "indirect", "generated", "enabled-runtime", "not-found",
+    "indirect", "generated", "enabled-runtime", "linked",
+    "linked-runtime", "masked-runtime", "transient", "bad",
+    _STATE_NOT_FOUND,
 }
 
 
@@ -285,14 +291,27 @@ class ServiceManager(BaseFeatureManager):
     ) -> str:
         """
             Run a state-query command and return the reported state string.
+
+            A unit systemd does not know makes ``is-enabled`` print
+            nothing on stdout and exit non-zero ("Failed to get unit
+            file state ..." on stderr); that is reported as
+            ``not-found``.  A state outside ``valid_states``, a timeout
+            and a transport failure raise.
+
+            :raises ServiceQueryError: When no known state is reported.
         """
         run_result = self._runner.run(command, elevated=False)
-        reported_state = run_result.stdout.strip()
+        stdout_state = run_result.stdout.strip()
+        reported_state = stdout_state
         if len(reported_state) == 0:
             reported_state = run_result.stderr.strip()
 
         if reported_state in valid_states:
             return reported_state
+
+        timed_out = bool(getattr(run_result, "timed_out", False))
+        if len(stdout_state) == 0 and run_result.exit_code > 0 and not timed_out:
+            return _STATE_NOT_FOUND
 
         raise ServiceQueryError(
             command=command,

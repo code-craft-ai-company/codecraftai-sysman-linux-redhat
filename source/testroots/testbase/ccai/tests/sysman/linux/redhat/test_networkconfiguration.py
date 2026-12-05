@@ -5,6 +5,8 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
+from ccai.sysman.linux.redhat.featurebase import FileReadError
 from ccai.sysman.linux.redhat.networkconfiguration import (
     NetworkActionStatus,
     NetworkConfigurator,
@@ -98,7 +100,7 @@ def test_add_hosts_entry_writes_tee():
     nc = NetworkConfigurator(runner, NetworkManagerConfig(elevated=True))
     result = nc.add_hosts_entry("10.0.0.5", ["app.example.com", "app"])
     testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("10.0.0.5" in tee_calls[0]["stdin"])
     testbase.assert_true("app.example.com" in tee_calls[0]["stdin"])
@@ -119,7 +121,7 @@ def test_remove_hosts_entry_strips_line():
     nc = NetworkConfigurator(runner, NetworkManagerConfig())
     result = nc.remove_hosts_entry("10.0.0.5")
     testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_false("10.0.0.5" in tee_calls[0]["stdin"])
     return
 
@@ -138,7 +140,7 @@ def test_set_nameservers_replaces_existing_lines():
     nc = NetworkConfigurator(runner, NetworkManagerConfig())
     result = nc.set_nameservers(["1.1.1.1", "1.0.0.1"])
     testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("nameserver 1.1.1.1" in tee_calls[0]["stdin"])
     testbase.assert_true("nameserver 1.0.0.1" in tee_calls[0]["stdin"])
     testbase.assert_false("8.8.8.8" in tee_calls[0]["stdin"])
@@ -157,7 +159,7 @@ def test_add_ntp_server_appends_line():
     nc = NetworkConfigurator(runner, NetworkManagerConfig(elevated=True))
     result = nc.add_ntp_server("10.0.0.1")
     testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("server 10.0.0.1 iburst" in tee_calls[0]["stdin"])
     return
 
@@ -184,4 +186,68 @@ def test_add_connection_dispatches_nmcli():
     testbase.assert_true("nmcli" in add_call["args"])
     testbase.assert_true("connection.autoconnect" in add_call["args"])
     testbase.assert_true("ipv4.addresses" in add_call["args"])
+    return
+
+
+def test_remove_ntp_server_matches_address_exactly():
+    """
+        MYT-470: removing 10.0.0.1 leaves 10.0.0.10 and 10.0.0.100.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/chrony.conf")] = RunResult(
+        exit_code=0,
+        stdout=(
+            "server 10.0.0.1 iburst\n"
+            "server 10.0.0.10 iburst\n"
+            "server 10.0.0.100 iburst\n"
+        ),
+        stderr="", command=["cat"],
+    )
+    nc = NetworkConfigurator(runner, NetworkManagerConfig(elevated=True))
+    result = nc.remove_ntp_server("10.0.0.1")
+    testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    written = tee_calls[0]["stdin"]
+    testbase.assert_true("server 10.0.0.10 iburst" in written)
+    testbase.assert_true("server 10.0.0.100 iburst" in written)
+    testbase.assert_true("server 10.0.0.1 iburst" not in written)
+    return
+
+
+def test_add_ntp_server_not_skipped_for_longer_address():
+    """
+        MYT-470: 10.0.0.1 is added even though 10.0.0.10 is configured.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/chrony.conf")] = RunResult(
+        exit_code=0, stdout="server 10.0.0.10 iburst\n", stderr="",
+        command=["cat"],
+    )
+    nc = NetworkConfigurator(runner, NetworkManagerConfig(elevated=True))
+    result = nc.add_ntp_server("10.0.0.1")
+    testbase.assert_equal(result.status, NetworkActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_true("server 10.0.0.1 iburst" in tee_calls[0]["stdin"])
+    testbase.assert_true("server 10.0.0.10 iburst" in tee_calls[0]["stdin"])
+    return
+
+
+def test_add_ntp_server_raises_and_does_not_write_when_read_fails():
+    """
+        MYT-106: a failed read of chrony.conf must not lead to a
+        rewrite of the file from an empty baseline.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/chrony.conf")] = RunResult(
+        exit_code=-1, stdout="", stderr="", command=["cat"],
+    )
+    nc = NetworkConfigurator(runner, NetworkManagerConfig(elevated=True))
+    raised = False
+    try:
+        nc.add_ntp_server("10.0.0.1")
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
     return

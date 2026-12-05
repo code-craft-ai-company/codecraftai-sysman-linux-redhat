@@ -12,6 +12,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -139,7 +141,7 @@ class KernelParamManager(BaseFeatureManager):
                 key=key, applied_value=value, filename=filename,
             )
         return self._dispatch(
-            command=["tee", path],
+            command=atomic_write_command(path=path),
             detail=key,
             stdin=new_content,
             operation="persist",
@@ -170,7 +172,7 @@ class KernelParamManager(BaseFeatureManager):
                 key=key, filename=filename,
             )
         return self._dispatch(
-            command=["tee", path],
+            command=atomic_write_command(path=path),
             detail=key,
             stdin=new_content,
             operation="remove_persisted",
@@ -203,11 +205,18 @@ class KernelParamManager(BaseFeatureManager):
     def _read_file(self, *, path: str) -> str:
         """
             Read a drop-in file via ``cat``, returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
 
 class KernelModuleManager(BaseFeatureManager):
@@ -287,7 +296,7 @@ class KernelModuleManager(BaseFeatureManager):
         new_modules.append(name)
         new_content = "\n".join(new_modules) + "\n"
         return self._dispatch(
-            command=["tee", path],
+            command=atomic_write_command(path=path),
             detail=name,
             stdin=new_content,
             operation="persist_load",
@@ -316,7 +325,7 @@ class KernelModuleManager(BaseFeatureManager):
         if len(new_modules) > 0:
             new_content = "\n".join(new_modules) + "\n"
         return self._dispatch(
-            command=["tee", path],
+            command=atomic_write_command(path=path),
             detail=name,
             stdin=new_content,
             operation="remove_persisted_load",
@@ -337,11 +346,18 @@ class KernelModuleManager(BaseFeatureManager):
     def _read_file(self, *, path: str) -> str:
         """
             Read a drop-in file via ``cat``.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
 
 def _set_sysctl_line(*, content: str, key: str, value: str) -> str:

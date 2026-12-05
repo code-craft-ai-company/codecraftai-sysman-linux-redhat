@@ -6,6 +6,8 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
+from ccai.sysman.linux.redhat.featurebase import FileReadError
 from ccai.sysman.linux.redhat.identitymanagement import (
     IdentityActionStatus,
     IdentityCredentialError,
@@ -151,7 +153,7 @@ class _MockAuthenticationManager:
             exit_code=0,
             stdout="",
             stderr="",
-            command=["tee", "/etc/nsswitch.conf"],
+            command=atomic_write_command(path="/etc/nsswitch.conf"),
         )
         return rtnval
 
@@ -349,10 +351,11 @@ def test_join_password_via_stdin_never_on_argv():
     return
 
 
-def test_join_otp_rides_on_stdin():
+def test_join_otp_rides_on_argv_and_is_redacted():
     """
-        join() with a one-time password puts the OTP on stdin and the
-        bare ``--one-time-password`` flag on argv (no value).
+        MYT-617 / D38: realm(8) reads a one-time password only as
+        ``--one-time-password=<otp>``, so join() puts it on argv (not on
+        stdin) and redacts it in the recorded command.
     """
     otp_value = "TopSecretOTP"
     runner = _MockRunner()
@@ -365,9 +368,28 @@ def test_join_otp_rides_on_stdin():
 
     join_calls = [c for c in runner.calls if c["args"][:2] == ["realm", "join"]]
     testbase.assert_equal(len(join_calls), 1)
-    testbase.assert_equal(join_calls[0]["stdin"], otp_value)
-    testbase.assert_false(otp_value in join_calls[0]["args"])
-    testbase.assert_true("--one-time-password" in join_calls[0]["args"])
+    testbase.assert_equal(join_calls[0]["stdin"], None)
+    testbase.assert_equal(
+        join_calls[0]["args"],
+        ["realm", "join", "example.com", "--one-time-password=TopSecretOTP"],
+    )
+    testbase.assert_false(otp_value in " ".join(result.command))
+    testbase.assert_true(
+        any(token.startswith("--one-time-password=") for token in result.command)
+    )
+    return
+
+
+def test_join_otp_redacted_in_dry_run_result():
+    """
+        MYT-617: the dry-run result never carries the OTP.
+    """
+    runner = _MockRunner()
+    im = IdentityManager(runner, IdentityManagerConfig(dry_run=True))
+    result = im.join("example.com", one_time_password="TopSecretOTP")
+    testbase.assert_equal(result.status, IdentityActionStatus.DRY_RUN)
+    testbase.assert_false("TopSecretOTP" in " ".join(result.command))
+    testbase.assert_equal(runner.calls, [])
     return
 
 
@@ -553,9 +575,9 @@ def test_write_sssd_dropin_uses_tee_and_chmod_chown():
     result = im.write_sssd_dropin("example", sections)
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
 
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_equal(tee_calls[0]["args"], ["tee", "/etc/sssd/conf.d/example.conf"])
+    testbase.assert_equal(tee_calls[0]["args"], atomic_write_command(path="/etc/sssd/conf.d/example.conf"))
     testbase.assert_true("[domain/example.com]" in (tee_calls[0]["stdin"] or ""))
 
     chmod_calls = [c for c in runner.calls if c["args"][0] == "chmod"]
@@ -581,7 +603,7 @@ def test_set_sssd_directive_skipped_when_unchanged():
         value="ipa",
     )
     testbase.assert_equal(result.status, IdentityActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -602,7 +624,7 @@ def test_set_sssd_directive_preserves_other_sections():
         value="ldap",
     )
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     new_text = tee_calls[0]["stdin"] or ""
     testbase.assert_true("id_provider = ldap" in new_text)
@@ -641,7 +663,7 @@ def test_remove_sssd_directive_strips_line():
         key="ipa_server",
     )
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true(len(tee_calls) >= 1)
     testbase.assert_false("ipa_server" in (tee_calls[0]["stdin"] or ""))
     return
@@ -844,7 +866,7 @@ def test_set_default_realm_writes_when_changed():
     im = IdentityManager(runner, IdentityManagerConfig())
     result = im.set_default_realm("NEW.EXAMPLE.COM")
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"] or ""
     testbase.assert_true("default_realm = NEW.EXAMPLE.COM" in written)
@@ -879,7 +901,7 @@ def test_add_kdc_inserts_into_existing_block():
     im = IdentityManager(runner, IdentityManagerConfig())
     result = im.add_kdc("EXAMPLE.COM", "kdc2.example.com")
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"] or ""
     testbase.assert_true("kdc = kdc1.example.com" in written)
@@ -898,7 +920,7 @@ def test_remove_kdc_strips_line():
     im = IdentityManager(runner, IdentityManagerConfig())
     result = im.remove_kdc("EXAMPLE.COM", "kdc1.example.com")
     testbase.assert_equal(result.status, IdentityActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"] or ""
     testbase.assert_false("kdc = kdc1.example.com" in written)
@@ -1099,7 +1121,7 @@ def test_ensure_nss_ordering_failed_propagates():
             exit_code=2,
             stdout="",
             stderr="permission denied",
-            command=["tee", "/etc/nsswitch.conf"],
+            command=atomic_write_command(path="/etc/nsswitch.conf"),
         ),
     )
     im = IdentityManager(
@@ -1164,4 +1186,58 @@ def test_failed_dispatch_preserves_exit_code_and_stderr():
     testbase.assert_equal(result.status, IdentityActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 4)
     testbase.assert_equal(result.stderr, "kerberos error")
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-108: sssd.conf is root-only; the write verbs must read it with
+# the elevation of the write and must not rewrite it after a failed read
+# ----------------------------------------------------------------------
+
+
+def test_set_sssd_directive_reads_with_write_elevation():
+    """
+        With ``elevated=True`` the read that precedes the rewrite of
+        sssd.conf is elevated too.
+    """
+    runner = _runner_with_sssd_conf(_SSSD_SAMPLE)
+    im = IdentityManager(runner, IdentityManagerConfig(elevated=True))
+    im.set_sssd_directive(
+        section="domain/example.com",
+        key="id_provider",
+        value="ldap",
+    )
+    cat_calls = [
+        c for c in runner.calls
+        if c["args"] == ["cat", "/etc/sssd/sssd.conf"]
+    ]
+    testbase.assert_true(len(cat_calls) >= 1)
+    testbase.assert_true(cat_calls[0]["elevated"])
+    return
+
+
+def test_set_sssd_directive_raises_when_read_fails():
+    """
+        A read refused with "Permission denied" raises FileReadError and
+        nothing is written (the file is not replaced by one directive).
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/sssd/sssd.conf")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/sssd/sssd.conf: Permission denied",
+        command=["cat"],
+    )
+    im = IdentityManager(runner, IdentityManagerConfig())
+    raised = False
+    try:
+        im.set_sssd_directive(
+            section="domain/example.com",
+            key="id_provider",
+            value="ldap",
+        )
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
     return

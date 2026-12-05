@@ -327,3 +327,32 @@ def test_aspect_protocol_conformance():
     aspect = _RecordingAspect(name="A", events=events)
     testbase.assert_true(isinstance(aspect, IExecutionAspect))
     return
+
+
+def test_local_runner_maps_missing_program_to_exit_127():
+    """
+        MYT-473: a program that does not exist yields a RunResult with
+        exit code 127 (what a shell and the SSH runner report), not an
+        exception.
+    """
+    runner = LocalCommandRunner(LocalRunnerConfig())
+    error = FileNotFoundError(2, "No such file or directory", "nosuchtool")
+    with mock.patch("subprocess.run", side_effect=error):
+        result = runner.run(["nosuchtool", "--version"])
+    testbase.assert_equal(result.exit_code, 127)
+    testbase.assert_false(result.timed_out)
+    testbase.assert_true("nosuchtool" in result.stderr)
+    testbase.assert_equal(result.command[-2:], ["nosuchtool", "--version"])
+    return
+
+
+def test_local_runner_maps_unexecutable_program_to_exit_126():
+    """
+        MYT-473: a program that cannot be executed yields exit code 126.
+    """
+    runner = LocalCommandRunner(LocalRunnerConfig())
+    error = PermissionError(13, "Permission denied", "/opt/tool")
+    with mock.patch("subprocess.run", side_effect=error):
+        result = runner.run(["/opt/tool"])
+    testbase.assert_equal(result.exit_code, 126)
+    return

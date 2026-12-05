@@ -205,7 +205,7 @@ class PackageUpdateInfo:
 
 ### Property 7: File Existence Validation
 
-*For any* file path provided to `install_local()`, if the file does not exist on disk, a `PackageFileNotFoundError` should be raised before the command runner is invoked.
+*For any* file path provided to `install_local()`, if the file does not exist on the target (`test -f` through the runner exits 1, whatever the runner), a `PackageFileNotFoundError` should be raised before `dnf` is invoked.
 
 **Validates: Requirements 6.2**
 
@@ -291,7 +291,7 @@ When `PackageManagerConfig.elevated` is `True`, the `PackageManager` passes
 | Exception | Raised When |
 |---|---|
 | `PackageQueryError` | `rpm -q` or `dnf check-update` returns an unexpected non-zero exit code |
-| `PackageFileNotFoundError` | `install_local()` is called with a path that does not exist on disk |
+| `PackageFileNotFoundError` | `install_local()` is called with a path that does not exist on the target (`test -f` probe) |
 
 All other failures are surfaced as a `PackageActionResult` with `status=FAILED` so the
 coordinator can decide how to respond without catching exceptions for normal operational
@@ -334,7 +334,7 @@ source/testroots/testbase/
 - Each public method has at minimum: a success path test, a skip/idempotency test, a
   failure path test, and a dry-run test.
 - `list_updates()` has an additional test for exit code `100` being treated as success.
-- `install_local()` has a test for `PackageFileNotFoundError` before the runner is called.
+- `install_local()` has a test for `PackageFileNotFoundError` before `dnf` is called (the `test -f` probe exits 1).
 - No test requires root access or a live `dnf` installation.
 
 ### Property-Based Testing

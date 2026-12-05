@@ -208,3 +208,41 @@ def test_register_activation_key_path_overrides_credential():
     testbase.assert_true("--username" not in argv)
     testbase.assert_true("s3cret" not in argv)
     return
+
+
+def test_register_result_command_redacts_password():
+    """
+        MYT-241: the command recorded on the result never carries the
+        password or the activation key (dry-run shows the recorded form
+        without running anything).
+    """
+    runner = _MockRunner()
+    sm = SubscriptionManager(runner, SubscriptionManagerConfig(dry_run=True))
+    result = sm.register(username="alice", password="s3cret")
+    testbase.assert_true("--password" in result.command)
+    testbase.assert_true("s3cret" not in result.command)
+
+    key_result = sm.register(activation_key="AK-1234", org="example-org")
+    testbase.assert_true("--activationkey" in key_result.command)
+    testbase.assert_true("AK-1234" not in key_result.command)
+    testbase.assert_true("example-org" in key_result.command)
+    return
+
+
+def test_register_result_command_redacted_after_run():
+    """
+        MYT-241: the same holds for the command echoed back by the
+        runner on a real dispatch.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="",
+        command=[
+            "subscription-manager", "register",
+            "--username", "alice", "--password", "s3cret",
+        ],
+    ))
+    sm = SubscriptionManager(runner, SubscriptionManagerConfig(elevated=True))
+    result = sm.register(username="alice", password="s3cret")
+    testbase.assert_equal(result.status, SubscriptionActionStatus.SUCCESS)
+    testbase.assert_true("s3cret" not in result.command)
+    return

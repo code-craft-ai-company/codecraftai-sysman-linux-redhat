@@ -33,6 +33,11 @@ class LocalRunnerConfig:
     sudo_path: str = "/usr/bin/sudo"
 
 
+# Exit codes a POSIX shell reports for a command it could not start.
+_EXIT_COMMAND_NOT_EXECUTABLE = 126
+_EXIT_COMMAND_NOT_FOUND = 127
+
+
 class LocalCommandRunner:
     """
         :class:`ICommandRunner` implementation that executes commands through
@@ -126,6 +131,7 @@ class LocalCommandRunner:
             timeout=timeout,
             transport="local",
             dry_run=self._config.dry_run,
+            has_stdin=stdin is not None,
         )
 
         self._apply_before_aspects(context=context)
@@ -272,6 +278,28 @@ class LocalCommandRunner:
                 transport="local",
             )
             return timeout_result
+        except FileNotFoundError as fnf:
+            # The program (or the working directory) does not exist.
+            # Report it the way a shell does, exit 127, so callers see
+            # the same RunResult contract as with the SSH runner.
+            missing_result = RunResult(
+                exit_code=_EXIT_COMMAND_NOT_FOUND,
+                stdout="",
+                stderr=str(fnf),
+                command=list(args),
+                transport="local",
+            )
+            return missing_result
+        except PermissionError as perm:
+            # The program exists but cannot be executed: shell exit 126.
+            denied_result = RunResult(
+                exit_code=_EXIT_COMMAND_NOT_EXECUTABLE,
+                stdout="",
+                stderr=str(perm),
+                command=list(args),
+                transport="local",
+            )
+            return denied_result
 
         stdout_text = proc.stdout if proc.stdout is not None else ""
         stderr_text = proc.stderr if proc.stderr is not None else ""

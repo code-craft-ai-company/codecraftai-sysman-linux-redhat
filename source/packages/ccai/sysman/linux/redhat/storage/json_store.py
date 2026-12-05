@@ -15,6 +15,10 @@ from ccai.sysman.linux.redhat.runners.models import RunResult
 from ccai.sysman.linux.redhat.storage.base import CommandLogEntry
 
 
+# Permission bits for a command-log file this backend creates.
+_LOG_FILE_MODE = 0o600
+
+
 class JSONStorage:
     """
         File-based JSON storage that writes one entry per line.  Read and
@@ -118,6 +122,12 @@ class JSONStorage:
             if not os.path.exists(parent):
                 os.makedirs(parent, exist_ok=True)
         if not os.path.exists(self._file_path):
-            with open(self._file_path, "w", encoding="utf-8") as outfile:
-                outfile.write("")
+            # The command log can hold command lines and output; create
+            # it readable by its owner only, whatever the umask.
+            descriptor = os.open(
+                self._file_path,
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                _LOG_FILE_MODE,
+            )
+            os.close(descriptor)
         return

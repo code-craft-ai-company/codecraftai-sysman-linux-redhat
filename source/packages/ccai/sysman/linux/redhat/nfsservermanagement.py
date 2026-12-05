@@ -19,6 +19,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.base import ICommandRunner
 from ccai.sysman.linux.redhat.runners.models import RunResult
@@ -29,7 +30,6 @@ from ccai.sysman.linux.redhat.runners.models import RunResult
 # ----------------------------------------------------------------------
 
 _CAT = "cat"
-_TEE = "tee"
 _RM = "rm"
 _LS = "ls"
 _EXPORTFS = "exportfs"
@@ -329,7 +329,7 @@ class NfsServerManager(BaseFeatureManager):
             :returns: The :class:`NfsActionResult`.
         """
         dropin_path = self._dropin_path()
-        write_command = [_TEE, dropin_path]
+        write_command = atomic_write_command(path=dropin_path)
 
         existing = self._read_file(path=dropin_path)
         if existing is None:
@@ -393,7 +393,7 @@ class NfsServerManager(BaseFeatureManager):
             :returns: The :class:`NfsActionResult`.
         """
         dropin_path = self._dropin_path()
-        write_command = [_TEE, dropin_path]
+        write_command = atomic_write_command(path=dropin_path)
 
         existing = self._read_file(path=dropin_path)
         if existing is None:
@@ -459,7 +459,7 @@ class NfsServerManager(BaseFeatureManager):
             :returns: The :class:`NfsActionResult`.
         """
         dropin_path = self._dropin_path()
-        write_command = [_TEE, dropin_path]
+        write_command = atomic_write_command(path=dropin_path)
 
         existing = self._read_file(path=dropin_path)
         if existing is None:
@@ -673,7 +673,7 @@ class NfsServerManager(BaseFeatureManager):
         """
         cfg = self._typed_config()
         target_path = cfg.idmapd_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         body = self._read_file(path=target_path)
         if body is None:
@@ -766,7 +766,7 @@ class NfsServerManager(BaseFeatureManager):
         """
         cfg = self._typed_config()
         target_path = cfg.nfs_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         body = self._read_file(path=target_path)
         if body is None:
@@ -833,7 +833,7 @@ class NfsServerManager(BaseFeatureManager):
         """
         cfg = self._typed_config()
         target_path = cfg.nfs_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         body = self._read_file(path=target_path)
         if body is None:

@@ -68,8 +68,10 @@ declared directory.
    `realm join <domain>` with the supplied credential.  Credentials
    SHALL be passed via an `SshCredential`-style abstraction from
    `codecraftai-credentials` (or an equivalent credential object) and
-   forwarded to `realm join` through `stdin` (`--one-time-password`
-   or `-U <user>` + `stdin` password) — never on argv.
+   forwarded to `realm join` as `-U <user>` + `stdin` password — never
+   on argv.  A one-time password is the exception: realm(8) accepts it
+   only as `--one-time-password=<otp>` on the command line, so it is on
+   argv and SHALL be redacted in every recorded command.
 2. WHEN the system is already joined to the requested realm THE
    SYSTEM SHALL return `IdentityActionResult(status=SKIPPED)`.
 3. WHEN the coordinator requests a leave THE SYSTEM SHALL invoke

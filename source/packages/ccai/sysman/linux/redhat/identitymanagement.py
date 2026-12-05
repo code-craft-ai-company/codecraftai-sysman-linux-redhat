@@ -10,8 +10,11 @@
 # AuthenticationManager (3-authentication-management) so a single
 # well-defined code path owns nsswitch.conf.
 #
-# Credential bytes (passwords, OTPs, keytab passphrases) are routed
-# through runner ``stdin`` only — never on argv.  The
+# Credential bytes (passwords, keytab passphrases) are routed through
+# runner ``stdin`` only — never on argv.  The one exception is the
+# ``realm join`` one-time password: realm(8) reads it only as the value
+# of ``--one-time-password=<otp>``, so it is on argv (and redacted in
+# every recorded command).  The
 # :class:`SanitisedDispatchMixin` guarantees the recorded
 # ``command`` field on a result equals the caller-supplied argv,
 # never the runner's annotated command.
@@ -29,6 +32,9 @@ from ccai.sysman.linux.redhat.featurebase import (
     FeatureActionResult,
     FeatureConfig,
     SanitisedDispatchMixin,
+    read_file_checked,
+    redact_recorded_command,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.base import ICommandRunner
 
@@ -38,7 +44,6 @@ from ccai.sysman.linux.redhat.runners.base import ICommandRunner
 # ----------------------------------------------------------------------
 
 _CAT = "cat"
-_TEE = "tee"
 _CHMOD = "chmod"
 _CHOWN = "chown"
 _LS = "ls"
@@ -393,7 +398,11 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             membership probe.
 
             Credential bytes ride on runner ``stdin`` — argv carries
-            only the realm and a username flag.
+            only the realm and a username flag.  A one-time password is
+            the exception: realm(8) takes it only on the command line
+            (``--one-time-password=<otp>``), so while ``realm join``
+            runs it is visible in the target's process list; it is
+            redacted in the recorded ``command`` of every result.
 
             :param domain: The realm / domain to join.
             :param credential: A credential-shaped object exposing
@@ -402,11 +411,10 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
                                accessor.
             :param one_time_password: Pre-shared one-time password.
                                       When supplied, used in place of
-                                      a credential.  The password is
-                                      delivered via stdin — argv
-                                      carries only the
-                                      ``--one-time-password`` flag, not
-                                      its value.
+                                      a credential and passed as
+                                      ``--one-time-password=<otp>``
+                                      (realm reads it from nowhere
+                                      else); nothing is sent on stdin.
             :param user: Override admin username when ``credential``
                          does not carry one.
 
@@ -422,17 +430,17 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             one_time_password=one_time_password,
         )
 
-        sanitised_command = _build_join_argv(
+        join_command = _build_join_argv(
             domain=domain,
             admin_user=admin_user,
-            using_otp=one_time_password is not None,
+            one_time_password=one_time_password,
         )
 
         if self._config.dry_run:
             dry = IdentityActionResult(
                 status=IdentityActionStatus.DRY_RUN,
                 detail=domain,
-                command=list(sanitised_command),
+                command=redact_recorded_command(command=list(join_command)),
                 realm=domain,
             )
             return dry
@@ -442,13 +450,13 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail=domain,
-                command=list(sanitised_command),
+                command=redact_recorded_command(command=list(join_command)),
                 realm=domain,
             )
             return skipped
 
         rtnval = self._dispatch(
-            command=sanitised_command,
+            command=join_command,
             detail=domain,
             stdin=stdin_payload,
             operation="join",
@@ -587,7 +595,7 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`IdentityActionResult`.
         """
         target_path = path if path is not None else self._typed_config().sssd_conf_path
-        existing_text = self._read_file(path=target_path)
+        existing_text = self._read_file(path=target_path, for_update=True)
         parsed = _parse_ini_text(text=existing_text)
 
         existing_section = parsed.get(section, {})
@@ -595,7 +603,7 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail="{}:{}={}".format(section, key, value),
-                command=[_TEE, target_path],
+                command=atomic_write_command(path=target_path),
                 realm=None,
             )
             return skipped
@@ -631,14 +639,14 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
                       when the directive is already absent.
         """
         target_path = path if path is not None else self._typed_config().sssd_conf_path
-        existing_text = self._read_file(path=target_path)
+        existing_text = self._read_file(path=target_path, for_update=True)
         parsed = _parse_ini_text(text=existing_text)
 
         if section not in parsed:
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail="{}:{}".format(section, key),
-                command=[_TEE, target_path],
+                command=atomic_write_command(path=target_path),
                 realm=None,
             )
             return skipped
@@ -646,7 +654,7 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail="{}:{}".format(section, key),
-                command=[_TEE, target_path],
+                command=atomic_write_command(path=target_path),
                 realm=None,
             )
             return skipped
@@ -868,14 +876,16 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`IdentityActionResult`.
         """
         cfg = self._typed_config()
-        existing_text = self._read_file(path=cfg.krb5_conf_path)
+        existing_text = self._read_file(
+            path=cfg.krb5_conf_path, for_update=True,
+        )
         existing_kdcs = _krb_realm_kdcs(text=existing_text, realm=realm)
 
         if host in existing_kdcs:
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail="{}:kdc={}".format(realm, host),
-                command=[_TEE, cfg.krb5_conf_path],
+                command=atomic_write_command(path=cfg.krb5_conf_path),
                 realm=realm,
             )
             return skipped
@@ -906,14 +916,16 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`IdentityActionResult`.
         """
         cfg = self._typed_config()
-        existing_text = self._read_file(path=cfg.krb5_conf_path)
+        existing_text = self._read_file(
+            path=cfg.krb5_conf_path, for_update=True,
+        )
         existing_kdcs = _krb_realm_kdcs(text=existing_text, realm=realm)
 
         if host not in existing_kdcs:
             skipped = IdentityActionResult(
                 status=IdentityActionStatus.SKIPPED,
                 detail="{}:kdc={}".format(realm, host),
-                command=[_TEE, cfg.krb5_conf_path],
+                command=atomic_write_command(path=cfg.krb5_conf_path),
                 realm=realm,
             )
             return skipped
@@ -1156,18 +1168,36 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
                     return rtnval
         return rtnval
 
-    def _read_file(self, *, path: str) -> str:
+    def _read_file(self, *, path: str, for_update: bool = False) -> str:
         """
             Read ``path`` through the runner via ``cat``.  Returns
-            the empty string when the file does not exist or the read
-            otherwise fails — the caller is expected to treat empty
-            content as "absent".
+            the empty string when the file does not exist — the caller
+            is expected to treat empty content as "absent".
+
+            :param path: Absolute path to read.
+            :param for_update: True when the caller is about to rewrite
+                               the file.  The read then runs with the
+                               elevation of the write, so a root-only
+                               file such as ``sssd.conf`` (mode 0600)
+                               is not mistaken for an absent one.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent.  A failed
+                                   read is never reported as empty
+                                   content: the write verbs would
+                                   replace the whole file with a single
+                                   directive.
         """
-        run_result = self._runner.run([_CAT, path], elevated=False)
-        if run_result.exit_code != 0:
+        read_elevated = False
+        if for_update:
+            read_elevated = self._config.elevated
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=read_elevated,
+        )
+        if content is None:
             rtnval = ""
             return rtnval
-        rtnval = run_result.stdout
+        rtnval = content
         return rtnval
 
     def _list_dropin_files(self, *, directory: str) -> list[str]:
@@ -1215,7 +1245,7 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
         realm: Optional[str] = None,
     ) -> IdentityActionResult:
         """
-            Write ``content`` to ``path`` via ``tee`` and then chmod
+            Write ``content`` to ``path`` via :func:`atomic_write_command` (temp file + ``mv``) and then chmod
             / chown to enforce ``mode`` / ``owner``.  Honours
             ``dry_run``: every dispatch short-circuits without
             contacting the runner.
@@ -1234,7 +1264,7 @@ class IdentityManager(SanitisedDispatchMixin, BaseFeatureManager):
         """
         actual_detail = detail if detail is not None else path
         write_result = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=actual_detail,
             stdin=content,
             operation=operation,
@@ -1300,16 +1330,17 @@ def _resolve_join_stdin(
     *,
     credential: Optional[object],
     one_time_password: Optional[str],
-) -> str:
+) -> Optional[str]:
     """
         Resolve the ``stdin`` payload for a ``realm join``.  An
-        explicit OTP wins over a credential.
+        explicit OTP wins over a credential; it travels on argv (see
+        :func:`_build_join_argv`), so the payload is then ``None``.
 
         :raises IdentityCredentialError: When neither input carries a
                                          secret payload.
     """
     if one_time_password is not None:
-        rtnval = one_time_password
+        rtnval: Optional[str] = None
         return rtnval
 
     if credential is not None:
@@ -1326,23 +1357,24 @@ def _build_join_argv(
     *,
     domain: str,
     admin_user: Optional[str],
-    using_otp: bool,
+    one_time_password: Optional[str],
 ) -> list[str]:
     """
-        Build the ``realm join`` argv.  The OTP / password value is
-        NOT placed on argv — it rides on stdin.  When an OTP is in
-        use, the bare ``--one-time-password`` flag is added (no
-        value).
+        Build the ``realm join`` argv.  A password never goes on argv
+        (it rides on stdin).  A one-time password does: realm(8) takes
+        it only as ``--one-time-password=<otp>``.  Recorded copies of
+        the argv are redacted by
+        :func:`ccai.sysman.linux.redhat.featurebase.redact_recorded_command`.
 
         :param domain: Realm / domain to join.
         :param admin_user: Admin user, or ``None``.
-        :param using_otp: True when an OTP rides on stdin.
+        :param one_time_password: The OTP, or ``None``.
 
         :returns: The argv as a new list.
     """
     rtnval: list[str] = [_REALM, "join", domain]
-    if using_otp:
-        rtnval.append("--one-time-password")
+    if one_time_password is not None:
+        rtnval.append("--one-time-password={}".format(one_time_password))
     if admin_user is not None and len(admin_user) > 0:
         rtnval.append("-U")
         rtnval.append(admin_user)

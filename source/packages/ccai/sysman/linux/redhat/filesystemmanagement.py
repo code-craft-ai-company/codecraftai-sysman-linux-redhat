@@ -12,6 +12,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.models import RunResult
 
@@ -153,14 +155,22 @@ class FilesystemManager(BaseFeatureManager):
             return _failed(path=path, run_result=run_result)
 
         if mode is not None:
-            self._runner.run(
+            chmod_result = self._runner.run(
                 ["chmod", mode, path], elevated=self._config.elevated,
             )
+            if chmod_result.exit_code != 0:
+                failed_chmod = _failed(path=path, run_result=chmod_result)
+                failed_chmod.detail = "directory created but chmod failed"
+                return failed_chmod
         if owner is not None or group is not None:
             spec = _owner_spec(owner=owner, group=group)
-            self._runner.run(
+            chown_result = self._runner.run(
                 ["chown", spec, path], elevated=self._config.elevated,
             )
+            if chown_result.exit_code != 0:
+                failed_chown = _failed(path=path, run_result=chown_result)
+                failed_chown.detail = "directory created but chown failed"
+                return failed_chown
 
         success = FilesystemActionResult(
             status=FilesystemActionStatus.SUCCESS,
@@ -377,14 +387,22 @@ class FilesystemManager(BaseFeatureManager):
 
     def _read_fstab(self) -> str:
         """
-            Read the fstab file via ``cat``.
+            Read the fstab file via ``cat``, returning empty when it is
+            absent.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite fstab from an empty
+                                   baseline.
         """
-        run_result = self._runner.run(
-            ["cat", self._config.fstab_path], elevated=self._config.elevated,
+        content = read_file_checked(
+            runner=self._runner,
+            path=self._config.fstab_path,
+            elevated=self._config.elevated,
         )
-        if run_result.exit_code != 0:
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _write_fstab(
         self,
@@ -393,9 +411,9 @@ class FilesystemManager(BaseFeatureManager):
         path: str,
     ) -> FilesystemActionResult:
         """
-            Write new fstab content using ``tee``.
+            Write new fstab content using :func:`atomic_write_command` (temp file + ``mv``).
         """
-        command = ["tee", self._config.fstab_path]
+        command = atomic_write_command(path=self._config.fstab_path)
         if self._config.dry_run:
             dry = FilesystemActionResult(
                 status=FilesystemActionStatus.DRY_RUN,

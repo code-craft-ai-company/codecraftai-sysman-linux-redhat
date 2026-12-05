@@ -7,6 +7,8 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
+from ccai.sysman.linux.redhat.featurebase import FileReadError
 from ccai.sysman.linux.redhat.filesystemmanagement import (
     FilesystemActionStatus,
     FilesystemManager,
@@ -230,7 +232,7 @@ def test_add_fstab_entry_writes_tee_when_absent():
         device="/dev/sdb1", mountpoint="/data", fstype="ext4",
     ))
     testbase.assert_equal(result.status, FilesystemActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("/dev/sdb1" in tee_calls[0]["stdin"])
     testbase.assert_true("/data" in tee_calls[0]["stdin"])
@@ -270,7 +272,80 @@ def test_remove_fstab_entry_strips_matching_line():
     fm = FilesystemManager(runner, FilesystemManagerConfig())
     result = fm.remove_fstab_entry("/data")
     testbase.assert_equal(result.status, FilesystemActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_false("/dev/sdb1" in tee_calls[0]["stdin"])
+    return
+
+
+def test_add_fstab_entry_raises_and_does_not_write_when_read_fails():
+    """
+        MYT-106: a failed read of fstab (transport failure, exit -1)
+        must not be taken for an empty file; nothing is written.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/fstab")] = RunResult(
+        exit_code=-1, stdout="", stderr="", command=["cat"],
+    )
+    fm = FilesystemManager(runner, FilesystemManagerConfig(elevated=True))
+    raised = False
+    try:
+        fm.add_fstab_entry(FstabEntry(
+            device="/dev/sdb1", mountpoint="/data", fstype="xfs",
+        ))
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
+    return
+
+
+def test_add_fstab_entry_treats_missing_fstab_as_empty():
+    """
+        MYT-106: an absent fstab is still an empty baseline.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/fstab")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/fstab: No such file or directory", command=["cat"],
+    )
+    fm = FilesystemManager(runner, FilesystemManagerConfig(elevated=True))
+    result = fm.add_fstab_entry(FstabEntry(
+        device="/dev/sdb1", mountpoint="/data", fstype="xfs",
+    ))
+    testbase.assert_equal(result.status, FilesystemActionStatus.SUCCESS)
+    return
+
+
+def test_create_directory_failed_when_chown_fails():
+    """
+        MYT-468: a chown that fails is reported, not swallowed.
+    """
+    runner = _MockRunner()
+    runner.results[("chown", "nosuchuser:app", "/srv/app")] = RunResult(
+        exit_code=1, stdout="", stderr="chown: invalid user", command=["chown"],
+    )
+    fm = FilesystemManager(runner, FilesystemManagerConfig(elevated=True))
+    result = fm.create_directory(
+        "/srv/app", mode="0755", owner="nosuchuser", group="app",
+    )
+    testbase.assert_equal(result.status, FilesystemActionStatus.FAILED)
+    testbase.assert_equal(result.stderr, "chown: invalid user")
+    return
+
+
+def test_create_directory_failed_when_chmod_fails():
+    """
+        MYT-468: a chmod that fails is reported and chown is not run.
+    """
+    runner = _MockRunner()
+    runner.results[("chmod", "0755", "/srv/app")] = RunResult(
+        exit_code=1, stdout="", stderr="chmod: not permitted", command=["chmod"],
+    )
+    fm = FilesystemManager(runner, FilesystemManagerConfig(elevated=True))
+    result = fm.create_directory("/srv/app", mode="0755", owner="app")
+    testbase.assert_equal(result.status, FilesystemActionStatus.FAILED)
+    chown_calls = [c for c in runner.calls if c["args"][0] == "chown"]
+    testbase.assert_equal(len(chown_calls), 0)
     return

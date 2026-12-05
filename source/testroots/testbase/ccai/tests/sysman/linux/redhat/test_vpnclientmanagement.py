@@ -6,6 +6,7 @@ import unittest
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Tuple
 
+from ccai import testbase
 from ccai.testbase.properties import given
 from ccai.testbase.properties import strategies as st
 
@@ -15,6 +16,7 @@ from ccai.sysman.common.vpnactionstatus import VPNActionStatus
 from ccai.sysman.common.vpnprovider import VPNProvider
 from ccai.sysman.common.vpnclientqueryerror import VPNClientQueryError
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.vpnclientmanagement import (
     RedHatVPNClientManager,
     RedHatVPNClientManagerConfig,
@@ -166,7 +168,7 @@ class TestInstallTailscale(unittest.TestCase):
         # rpm -q : not installed
         runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1, stdout="package tailscale is not installed")))
         # tee write succeeds
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
         # dnf install succeeds
         runner.prefix.append((("dnf", "install"), _RunResult(exit_code=0, stdout="installed")))
 
@@ -200,7 +202,7 @@ class TestInstallTailscale(unittest.TestCase):
     def test_install_tailscale_failed_on_dnf_error(self) -> None:
         runner = _MockRunner()
         runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1)))
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
         runner.prefix.append((("dnf", "install"), _RunResult(exit_code=2, stderr="boom")))
 
         manager = _make_manager(runner=runner)
@@ -233,7 +235,7 @@ class TestInstallTwingate(unittest.TestCase):
     def test_install_twingate_connector_runs_dnf_install(self) -> None:
         runner = _MockRunner()
         runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1)))
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
         runner.prefix.append((("dnf", "install"), _RunResult(exit_code=0)))
 
         manager = _make_manager(runner=runner)
@@ -249,7 +251,7 @@ class TestInstallTwingate(unittest.TestCase):
     def test_install_twingate_connector_uses_yum_when_configured(self) -> None:
         runner = _MockRunner()
         runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1)))
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
         runner.prefix.append((("yum", "install"), _RunResult(exit_code=0)))
 
         manager = _make_manager(runner=runner, package_manager="yum")
@@ -285,7 +287,7 @@ class TestConfigure(unittest.TestCase):
         runner = _MockRunner()
         # cat returns non-zero (file missing)
         runner.exact[("cat", "/etc/twingate/connector.conf")] = _RunResult(exit_code=1)
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
 
         manager = _make_manager(runner=runner)
         result = manager.configure(
@@ -294,7 +296,7 @@ class TestConfigure(unittest.TestCase):
             aspects=_aspects(),
         )
         self.assertEqual(result.status, VPNActionStatus.SUCCESS)
-        tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+        tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
         self.assertEqual(len(tee_calls), 1)
         self.assertIn("access_token=abc", tee_calls[0]["stdin"])
         self.assertIn("network=demo", tee_calls[0]["stdin"])
@@ -316,7 +318,7 @@ class TestConfigure(unittest.TestCase):
             aspects=_aspects(),
         )
         self.assertEqual(result.status, VPNActionStatus.SKIPPED)
-        tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+        tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
         self.assertEqual(tee_calls, [])
         return
 
@@ -630,7 +632,7 @@ class TestElevationAndDryRun(unittest.TestCase):
     def test_writes_pass_elevated_when_configured(self) -> None:
         runner = _MockRunner()
         runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1)))
-        runner.prefix.append((("tee",), _RunResult(exit_code=0)))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
         runner.prefix.append((("dnf", "install"), _RunResult(exit_code=0)))
 
         manager = _make_manager(runner=runner, elevated=True)
@@ -638,7 +640,7 @@ class TestElevationAndDryRun(unittest.TestCase):
 
         write_calls = [
             c for c in runner.calls
-            if c["args"][:1] == ["tee"] or c["args"][:2] == ["dnf", "install"]
+            if is_atomic_write_command(command=c["args"]) or c["args"][:2] == ["dnf", "install"]
         ]
         self.assertGreater(len(write_calls), 0)
         for call in write_calls:
@@ -730,7 +732,7 @@ def test_property_install_tailscale_idempotent(channel: str) -> None:
         tup = tuple(args)
         if tup[:2] == ("rpm", "-q"):
             return _rpm_response()
-        if tup[:1] == ("tee",):
+        if tup[:2] == ("sh", "-c"):
             return _RunResult(exit_code=0)
         if tup[:2] == ("dnf", "install"):
             installed_state["installed"] = True
@@ -938,7 +940,7 @@ class TestAuditRegressions(unittest.TestCase):
 
         tee_calls = [
             c for c in runner.calls
-            if c["args"][0] == "tee" and c["args"][-1].endswith(".repo")
+            if is_atomic_write_command(command=c["args"]) and c["args"][-1].endswith(".repo")
         ]
         self.assertEqual(len(tee_calls), 1)
         body = tee_calls[0]["stdin"] or ""
@@ -962,7 +964,7 @@ class TestAuditRegressions(unittest.TestCase):
 
         tee_calls = [
             c for c in runner.calls
-            if c["args"][0] == "tee" and c["args"][-1].endswith(".repo")
+            if is_atomic_write_command(command=c["args"]) and c["args"][-1].endswith(".repo")
         ]
         self.assertEqual(len(tee_calls), 1)
         body = tee_calls[0]["stdin"] or ""
@@ -986,7 +988,7 @@ class TestAuditRegressions(unittest.TestCase):
 
         tee_calls = [
             c for c in runner.calls
-            if c["args"][0] == "tee" and c["args"][-1].endswith(".repo")
+            if is_atomic_write_command(command=c["args"]) and c["args"][-1].endswith(".repo")
         ]
         self.assertEqual(len(tee_calls), 1)
         body = tee_calls[0]["stdin"] or ""
@@ -1016,7 +1018,7 @@ class TestAuditRegressions(unittest.TestCase):
 
         tee_calls = [
             c for c in runner.calls
-            if c["args"][0] == "tee" and c["args"][-1].endswith(".repo")
+            if is_atomic_write_command(command=c["args"]) and c["args"][-1].endswith(".repo")
         ]
         self.assertEqual(len(tee_calls), 1)
         body = tee_calls[0]["stdin"] or ""
@@ -1025,5 +1027,225 @@ class TestAuditRegressions(unittest.TestCase):
         return
 
 
+class TestMythosRegressions(unittest.TestCase):
+    """
+        Regression tests for the December 2026 scan findings.
+    """
+
+    def test_configure_twingate_restricts_new_file_before_write(self) -> None:
+        # MYT-242: a new connector.conf is created 0600 before the
+        # tokens are written to it.
+        runner = _MockRunner()
+        runner.exact[("cat", "/etc/twingate/connector.conf")] = _RunResult(exit_code=1)
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0, stdout="access_token=abc")))
+
+        manager = _make_manager(runner=runner)
+        result = manager.configure(
+            provider=VPNProvider.TWINGATE,
+            settings={"network": "demo", "access_token": "abc"},
+            aspects=_aspects(),
+        )
+        self.assertEqual(result.status, VPNActionStatus.SUCCESS)
+        argvs = [c["args"] for c in runner.calls]
+        create_index = argvs.index(
+            ["install", "-m", "0600", "/dev/null", "/etc/twingate/connector.conf"]
+        )
+        tee_index = argvs.index(atomic_write_command(path="/etc/twingate/connector.conf"))
+        self.assertLess(create_index, tee_index)
+        return
+
+    def test_configure_twingate_restricts_existing_file_before_write(self) -> None:
+        # MYT-242: an existing connector.conf is chmod-ed 0600 first.
+        runner = _MockRunner()
+        runner.exact[("cat", "/etc/twingate/connector.conf")] = _RunResult(
+            exit_code=0, stdout="network=old\n",
+        )
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
+
+        manager = _make_manager(runner=runner)
+        result = manager.configure(
+            provider=VPNProvider.TWINGATE,
+            settings={"network": "demo", "access_token": "abc"},
+            aspects=_aspects(),
+        )
+        self.assertEqual(result.status, VPNActionStatus.SUCCESS)
+        argvs = [c["args"] for c in runner.calls]
+        chmod_index = argvs.index(["chmod", "0600", "/etc/twingate/connector.conf"])
+        tee_index = argvs.index(atomic_write_command(path="/etc/twingate/connector.conf"))
+        self.assertLess(chmod_index, tee_index)
+        return
+
+    def test_configure_twingate_result_does_not_echo_tokens(self) -> None:
+        # MYT-242: tee echoes its stdin; that echo is not put on the
+        # result.
+        runner = _MockRunner()
+        runner.exact[("cat", "/etc/twingate/connector.conf")] = _RunResult(exit_code=1)
+        runner.prefix.append((("sh", "-c"), _RunResult(
+            exit_code=0, stdout="access_token=abc\nnetwork=demo\n",
+        )))
+
+        manager = _make_manager(runner=runner)
+        result = manager.configure(
+            provider=VPNProvider.TWINGATE,
+            settings={"network": "demo", "access_token": "abc"},
+            aspects=_aspects(),
+        )
+        self.assertEqual(result.status, VPNActionStatus.SUCCESS)
+        self.assertNotIn("access_token=abc", result.stdout or "")
+        return
+
+    def test_configure_twingate_fails_when_file_cannot_be_restricted(self) -> None:
+        # MYT-242: no tokens are written to a file that could not be
+        # restricted.
+        runner = _MockRunner()
+        runner.exact[("cat", "/etc/twingate/connector.conf")] = _RunResult(exit_code=1)
+        runner.prefix.append((("install",), _RunResult(exit_code=1, stderr="denied")))
+
+        manager = _make_manager(runner=runner)
+        result = manager.configure(
+            provider=VPNProvider.TWINGATE,
+            settings={"network": "demo", "access_token": "abc"},
+            aspects=_aspects(),
+        )
+        self.assertEqual(result.status, VPNActionStatus.FAILED)
+        tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+        self.assertEqual(tee_calls, [])
+        return
+
+    def test_install_tailscale_repo_baseurl_has_basearch(self) -> None:
+        # MYT-621: repodata lives under the architecture directory.
+        runner = _MockRunner()
+        runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=1, stdout="package tailscale is not installed")))
+        runner.prefix.append((("sh", "-c"), _RunResult(exit_code=0)))
+        runner.prefix.append((("dnf", "install"), _RunResult(exit_code=0, stdout="installed")))
+
+        manager = _make_manager(runner=runner)
+        manager.install_tailscale(
+            version=None, channel="stable", aspects=_aspects(),
+        )
+        tee_calls = [
+            c for c in runner.calls
+            if is_atomic_write_command(command=c["args"]) and c["args"][-1].endswith(".repo")
+        ]
+        self.assertEqual(len(tee_calls), 1)
+        body_lines = (tee_calls[0]["stdin"] or "").splitlines()
+        baseurl_lines = [line for line in body_lines if line.startswith("baseurl=")]
+        self.assertEqual(len(baseurl_lines), 1)
+        self.assertTrue(baseurl_lines[0].endswith("/$basearch"))
+        self.assertIn("[tailscale-stable]", body_lines)
+        return
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_bring_up_tailscale_passes_authkey_through_private_file() -> None:
+    """
+        MYT-243 / D38: when ``mktemp -d`` gives a private directory,
+        the key is written (on stdin, unelevated) to a file inside
+        it, ``tailscale up`` gets ``--auth-key=file:<path>`` and the
+        file and directory are removed afterwards; the key is never
+        on argv.
+    """
+    runner = _MockRunner()
+    runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=0, stdout="1.66.0")))
+    runner.prefix.append((("tailscale", "status"), _RunResult(
+        exit_code=0, stdout=_tailscale_status_stopped(),
+    )))
+    runner.exact[("mktemp", "-d")] = _RunResult(exit_code=0, stdout="/tmp/tmp.Ab12Cd\n")
+
+    manager = _make_manager(runner=runner, elevated=True)
+    result = manager.bring_up(
+        provider=VPNProvider.TAILSCALE,
+        authkey="tskey-auth-SECRET",
+        hostname="myhost",
+        advertise_tags=None,
+        advertise_routes=None,
+        exit_node=False,
+        aspects=_aspects(),
+    )
+    testbase.assert_equal(result.status, VPNActionStatus.SUCCESS)
+    argvs = [c["args"] for c in runner.calls]
+    for argv in argvs:
+        testbase.assert_false("tskey-auth-SECRET" in " ".join(argv))
+
+    writes = [c for c in runner.calls if c["args"][:2] == ["sh", "-c"]]
+    testbase.assert_equal(len(writes), 1)
+    testbase.assert_equal(writes[0]["args"][-1], "/tmp/tmp.Ab12Cd/authkey")
+    testbase.assert_equal(writes[0]["stdin"], "tskey-auth-SECRET")
+    testbase.assert_false(writes[0]["elevated"])
+
+    up = [c for c in runner.calls if c["args"][:2] == ["tailscale", "up"]]
+    testbase.assert_equal(len(up), 1)
+    testbase.assert_true("--auth-key=file:/tmp/tmp.Ab12Cd/authkey" in up[0]["args"])
+    testbase.assert_true(up[0]["elevated"])
+
+    up_index = argvs.index(up[0]["args"])
+    rm_index = argvs.index(["rm", "-f", "--", "/tmp/tmp.Ab12Cd/authkey"])
+    rmdir_index = argvs.index(["rmdir", "--", "/tmp/tmp.Ab12Cd"])
+    testbase.assert_true(up_index < rm_index < rmdir_index)
+    return
+
+
+def test_bring_up_tailscale_falls_back_to_argv_without_private_dir() -> None:
+    """
+        MYT-243: when ``mktemp -d`` fails the key is passed on the
+        command line (and redacted in the result).
+    """
+    runner = _MockRunner()
+    runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=0, stdout="1.66.0")))
+    runner.prefix.append((("tailscale", "status"), _RunResult(
+        exit_code=0, stdout=_tailscale_status_stopped(),
+    )))
+    runner.exact[("mktemp", "-d")] = _RunResult(exit_code=1, stderr="mktemp: failed")
+
+    manager = _make_manager(runner=runner)
+    result = manager.bring_up(
+        provider=VPNProvider.TAILSCALE,
+        authkey="tskey-auth-SECRET",
+        hostname=None,
+        advertise_tags=None,
+        advertise_routes=None,
+        exit_node=False,
+        aspects=_aspects(),
+    )
+    testbase.assert_equal(result.status, VPNActionStatus.SUCCESS)
+    up = [c for c in runner.calls if c["args"][:2] == ["tailscale", "up"]]
+    testbase.assert_equal(len(up), 1)
+    testbase.assert_true("--authkey=tskey-auth-SECRET" in up[0]["args"])
+    testbase.assert_false("tskey-auth-SECRET" in " ".join(result.command))
+    writes = [c for c in runner.calls if c["args"][:2] == ["sh", "-c"]]
+    testbase.assert_equal(writes, [])
+    return
+
+
+def test_bring_up_tailscale_removes_key_dir_when_write_fails() -> None:
+    """
+        MYT-243: a failed key-file write is FAILED, ``tailscale up``
+        is not run, and the private directory is still removed.
+    """
+    runner = _MockRunner()
+    runner.prefix.append((("rpm", "-q"), _RunResult(exit_code=0, stdout="1.66.0")))
+    runner.prefix.append((("tailscale", "status"), _RunResult(
+        exit_code=0, stdout=_tailscale_status_stopped(),
+    )))
+    runner.exact[("mktemp", "-d")] = _RunResult(exit_code=0, stdout="/tmp/tmp.Zz9\n")
+    runner.prefix.append((("sh", "-c"), _RunResult(exit_code=1, stderr="No space left")))
+
+    manager = _make_manager(runner=runner)
+    result = manager.bring_up(
+        provider=VPNProvider.TAILSCALE,
+        authkey="tskey-auth-SECRET",
+        hostname=None,
+        advertise_tags=None,
+        advertise_routes=None,
+        exit_node=False,
+        aspects=_aspects(),
+    )
+    testbase.assert_equal(result.status, VPNActionStatus.FAILED)
+    up = [c for c in runner.calls if c["args"][:2] == ["tailscale", "up"]]
+    testbase.assert_equal(up, [])
+    argvs = [c["args"] for c in runner.calls]
+    testbase.assert_true(["rmdir", "--", "/tmp/tmp.Zz9"] in argvs)
+    return

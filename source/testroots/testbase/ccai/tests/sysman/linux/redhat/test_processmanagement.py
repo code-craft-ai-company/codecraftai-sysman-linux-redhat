@@ -162,3 +162,26 @@ def test_set_cpu_affinity_with_cpu_list():
         runner.calls[-1]["args"], ["taskset", "-cp", "0-3", "1234"],
     )
     return
+
+
+def test_list_processes_keeps_rows_without_nice():
+    """
+        MYT-806: ps prints ``-`` in the NI column for real-time
+        scheduling classes; such a process is still listed, with
+        ``nice`` None.
+    """
+    stdout = (
+        "1 0 0 root Ss 0 2048 systemd /sbin/init\n"
+        "12 2 0 root S - 0 migration/0 [migration/0]\n"
+    )
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout=stdout, stderr="", command=["ps"],
+    ))
+    pm = ProcessManager(runner, ProcessManagerConfig())
+    procs = pm.list_processes()
+    testbase.assert_equal(len(procs), 2)
+    testbase.assert_equal(procs[0].nice, 0)
+    testbase.assert_equal(procs[1].pid, 12)
+    testbase.assert_equal(procs[1].nice, None)
+    testbase.assert_equal(procs[1].comm, "migration/0")
+    return

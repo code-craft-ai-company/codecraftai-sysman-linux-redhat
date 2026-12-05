@@ -26,6 +26,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     FeatureActionResult,
     FeatureConfig,
     SanitisedDispatchMixin,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -38,7 +40,6 @@ _CRYPTSETUP = "cryptsetup"
 _SYSTEMD_CRYPTENROLL = "systemd-cryptenroll"
 _CLEVIS = "clevis"
 _CAT = "cat"
-_TEE = "tee"
 _TEST = "test"
 
 
@@ -1053,9 +1054,9 @@ class EncryptionManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: An :class:`EncryptionActionResult`.
         """
         target_path = self._typed_config().crypttab_path
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
-        existing_content = self._read_file(path=target_path)
+        existing_content = self._read_file(path=target_path, for_update=True)
         if existing_content is None:
             existing_content = ""
         existing_entries = _parse_crypttab(content=existing_content)
@@ -1092,9 +1093,9 @@ class EncryptionManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: An :class:`EncryptionActionResult`.
         """
         target_path = self._typed_config().crypttab_path
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
-        existing_content = self._read_file(path=target_path)
+        existing_content = self._read_file(path=target_path, for_update=True)
         if existing_content is None:
             existing_content = ""
         existing_entries = _parse_crypttab(content=existing_content)
@@ -1140,9 +1141,9 @@ class EncryptionManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: An :class:`EncryptionActionResult`.
         """
         target_path = self._typed_config().crypttab_path
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
-        existing_content = self._read_file(path=target_path)
+        existing_content = self._read_file(path=target_path, for_update=True)
         if existing_content is None:
             existing_content = ""
         existing_entries = _parse_crypttab(content=existing_content)
@@ -1195,23 +1196,40 @@ class EncryptionManager(SanitisedDispatchMixin, BaseFeatureManager):
         )
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(
+        self,
+        *,
+        path: str,
+        for_update: bool = False,
+    ) -> Optional[str]:
         """
-            Read a file via ``cat`` without elevation, returning
-            ``None`` when the file does not exist (write paths treat
-            a missing file as 'no existing content').
+            Read a file via ``cat``, returning ``None`` when the file
+            does not exist (write paths treat a missing file as 'no
+            existing content').
 
             :param path: The absolute path to read.
+            :param for_update: True when the caller is about to rewrite
+                               the file.  The read then runs with the
+                               elevation of the write, so a root-only
+                               file such as ``/etc/crypttab`` (mode
+                               0600) is not mistaken for an absent one.
+                               Plain read verbs never elevate.
 
-            :returns: The file contents on success; ``None`` when
-                      ``cat`` reports a non-zero exit code.
+            :returns: The file contents on success; ``None`` when the
+                      file is absent.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent.  A failed
+                                   read is never reported as 'no
+                                   existing content': the write verbs
+                                   would replace the whole file.
         """
-        command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            rtnval: Optional[str] = None
-            return rtnval
-        rtnval = run_result.stdout
+        read_elevated = False
+        if for_update:
+            read_elevated = self._config.elevated
+        rtnval: Optional[str] = read_file_checked(
+            runner=self._runner, path=path, elevated=read_elevated,
+        )
         return rtnval
 
     def _mapping_exists(self, *, name: str) -> bool:

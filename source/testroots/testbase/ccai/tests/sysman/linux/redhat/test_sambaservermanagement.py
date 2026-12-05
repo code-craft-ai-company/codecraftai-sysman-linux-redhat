@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.runners.models import RunResult
 
 from ccai.sysman.linux.redhat.sambaservermanagement import (
@@ -234,7 +235,7 @@ def test_set_global_skipped_when_match():
     testbase.assert_equal(result.status, SambaActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if len(call["args"]) >= 1 and call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -262,8 +263,8 @@ def test_set_global_writes_when_changed():
     tee_calls = [
         call for call in runner.calls
         if len(call["args"]) >= 2
-        and call["args"][0] == "tee"
-        and call["args"][1] == _SMB_CONF_PATH
+        and is_atomic_write_command(command=call["args"])
+        and call["args"][-1] == _SMB_CONF_PATH
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -289,7 +290,7 @@ def test_remove_global_skipped_when_absent():
     testbase.assert_equal(result.status, SambaActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if len(call["args"]) >= 1 and call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -317,7 +318,7 @@ def test_remove_global_strips_directive():
     testbase.assert_equal(result.status, SambaActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -358,7 +359,7 @@ def test_define_share_writes_section():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -399,7 +400,7 @@ def test_define_share_skipped_when_directives_present():
     testbase.assert_equal(result.status, SambaActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -420,10 +421,10 @@ def test_define_share_dry_run():
     result = manager.define_share(spec=spec)
 
     testbase.assert_equal(result.status, SambaActionStatus.DRY_RUN)
-    testbase.assert_equal(result.command[0], "tee")
+    testbase.assert_true(is_atomic_write_command(command=result.command))
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -456,7 +457,7 @@ def test_remove_share_strips_block_with_boundary():
     testbase.assert_equal(result.status, SambaActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -482,7 +483,7 @@ def test_remove_share_skipped_when_absent():
     testbase.assert_equal(result.status, SambaActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -569,7 +570,7 @@ def test_update_share_replaces_directives_atomically():
     testbase.assert_equal(result.status, SambaActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -1014,7 +1015,7 @@ def test_dry_run_sweep_blocks_mutations():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
 
@@ -1049,7 +1050,7 @@ def test_failed_command_propagates_stderr_and_exit_code():
     """
     runner = _MockRunner()
     _seed_cat(runner, path=_SMB_CONF_PATH, body="")
-    runner.results[("tee", _SMB_CONF_PATH)] = _fail(
+    runner.results[tuple(atomic_write_command(path=_SMB_CONF_PATH))] = _fail(
         stderr="tee: cannot open", exit_code=1,
     )
 

@@ -335,3 +335,54 @@ def test_daemon_reload_runs():
     testbase.assert_equal(runner.calls[-1]["args"], ["systemctl", "daemon-reload"])
     testbase.assert_true(runner.calls[-1]["elevated"])
     return
+
+
+def test_query_accepts_linked_state():
+    """
+        MYT-618: ``linked`` is a documented is-enabled state; query()
+        returns it instead of raising.
+    """
+    runner = _MockRunner()
+    runner.results[("systemctl", "is-active", "app")] = _state_result("inactive", 3)
+    runner.results[("systemctl", "is-enabled", "app")] = _state_result("linked", 0)
+    sm = ServiceManager(runner, ServiceManagerConfig())
+    info = sm.query("app")
+    testbase.assert_equal(info.enabled_state, "linked")
+    return
+
+
+def test_query_maps_missing_unit_to_not_found():
+    """
+        MYT-618: for a unit systemd does not know, is-enabled prints
+        nothing on stdout and exits non-zero; that is ``not-found``.
+    """
+    runner = _MockRunner()
+    runner.results[("systemctl", "is-active", "gone")] = _state_result("inactive", 3)
+    runner.results[("systemctl", "is-enabled", "gone")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="Failed to get unit file state for gone.service: No such file or directory",
+        command=["systemctl"],
+    )
+    sm = ServiceManager(runner, ServiceManagerConfig())
+    info = sm.query("gone")
+    testbase.assert_equal(info.enabled_state, "not-found")
+    return
+
+
+def test_query_still_raises_when_query_did_not_run():
+    """
+        MYT-618: a transport failure (exit -1, no output) is not
+        ``not-found``.
+    """
+    runner = _MockRunner()
+    runner.results[("systemctl", "is-active", "app")] = RunResult(
+        exit_code=-1, stdout="", stderr="", command=["systemctl"],
+    )
+    sm = ServiceManager(runner, ServiceManagerConfig())
+    raised = False
+    try:
+        sm.query("app")
+    except ServiceQueryError:
+        raised = True
+    testbase.assert_true(raised)
+    return

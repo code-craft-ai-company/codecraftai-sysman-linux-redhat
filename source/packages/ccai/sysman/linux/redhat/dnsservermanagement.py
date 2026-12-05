@@ -21,6 +21,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -29,7 +31,7 @@ from ccai.sysman.linux.redhat.featurebase import (
 # ----------------------------------------------------------------------
 
 _CAT = "cat"
-_TEE = "tee"
+_MKDIR = "mkdir"
 _RM = "rm"
 _TEST = "test"
 _COMMAND = "command"
@@ -49,6 +51,11 @@ _DNSMASQ_BIN = "dnsmasq"
 
 _DEFAULT_BIND_ZONES_DIR = "/var/named"
 _DEFAULT_BIND_CONF_DROPIN_DIR = "/etc/named/zones.d"
+_DEFAULT_BIND_NAMED_CONF_PATH = "/etc/named.conf"
+
+# Zone types named keeps in its zone table, so that ``rndc zonestatus``
+# can confirm them after a reload (forward zones are not listed there).
+_BIND_LOADED_ZONE_TYPES = ("master", "primary", "slave", "secondary")
 _DEFAULT_UNBOUND_DROPIN_DIR = "/etc/unbound/conf.d"
 _DEFAULT_UNBOUND_DROPIN_BASENAME = "ccai.conf"
 _DEFAULT_DNSMASQ_DROPIN_DIR = "/etc/dnsmasq.d"
@@ -100,6 +107,14 @@ class DnsServerManagerConfig(FeatureConfig):
                                      ``zone "<name>" {}`` drop-in
                                      declarations.  Defaults to
                                      ``/etc/named/zones.d``.
+        :param bind_named_conf_path: Path of the main BIND
+                                     configuration file.  BIND reads
+                                     no directory of drop-ins on its
+                                     own, so every managed zone
+                                     declaration is referenced from
+                                     this file by an ``include``
+                                     statement.  Defaults to
+                                     ``/etc/named.conf``.
         :param unbound_dropin_dir: Directory holding Unbound
                                    drop-in configs.  Defaults to
                                    ``/etc/unbound/conf.d``.
@@ -116,6 +131,7 @@ class DnsServerManagerConfig(FeatureConfig):
     backend: Optional[DnsServerBackend] = None
     bind_zones_dir: str = _DEFAULT_BIND_ZONES_DIR
     bind_conf_dropin_dir: str = _DEFAULT_BIND_CONF_DROPIN_DIR
+    bind_named_conf_path: str = _DEFAULT_BIND_NAMED_CONF_PATH
     unbound_dropin_dir: str = _DEFAULT_UNBOUND_DROPIN_DIR
     unbound_dropin_basename: str = _DEFAULT_UNBOUND_DROPIN_BASENAME
     dnsmasq_dropin_dir: str = _DEFAULT_DNSMASQ_DROPIN_DIR
@@ -370,19 +386,22 @@ class DnsServerManager(BaseFeatureManager):
             :param path: Absolute path to read.
 
             :returns: File contents on success; ``None`` when the
-                      file cannot be read.
+                      file is absent.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent.  The
+                                   write verbs treat ``None`` as 'no
+                                   existing content', so a failed read
+                                   must not be reported as ``None``.
         """
-        command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
-            rtnval: Optional[str] = None
-            return rtnval
-        rtnval = run_result.stdout
+        rtnval: Optional[str] = read_file_checked(
+            runner=self._runner, path=path, elevated=False,
+        )
         return rtnval
 
     def _write_file(self, *, path: str, content: str) -> "FeatureActionResult":
         """
-            Write a file via ``tee``.
+            Write a file via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param path: Absolute path to write.
             :param content: New file content.
@@ -390,7 +409,7 @@ class DnsServerManager(BaseFeatureManager):
             :returns: A :class:`FeatureActionResult` populated with
                       the runner's outcome.
         """
-        command = [_TEE, path]
+        command = atomic_write_command(path=path)
         run_result = self._runner.run(
             list(command),
             elevated=self._config.elevated,
@@ -813,7 +832,7 @@ class DnsServerManager(BaseFeatureManager):
         )
         cfg = self._typed_config()
         zone_file_path = "{}/{}.db".format(cfg.bind_zones_dir, zone)
-        command = [_TEE, zone_file_path]
+        command = atomic_write_command(path=zone_file_path)
 
         if self._config.dry_run:
             rtnval = DnsActionResult(
@@ -862,6 +881,19 @@ class DnsServerManager(BaseFeatureManager):
             block; idempotent against the existing drop-in
             content; calls :meth:`reload` on a successful write.
 
+            BIND has no drop-in directory mechanism, so the drop-in
+            directory is created when missing and an
+            ``include "<drop-in>";`` statement is kept in
+            ``bind_named_conf_path``.  After the reload, a zone that
+            named loads itself (master / slave) is confirmed with
+            ``rndc zonestatus``; a zone named does not report is a
+            ``FAILED`` result, not a success.
+
+            ``SKIPPED`` is returned only when the drop-in is up to date
+            AND named.conf includes it; an up-to-date drop-in whose
+            include is missing has the include repaired, followed by
+            the reload and the ``rndc zonestatus`` confirmation.
+
             :param entry: The :class:`ZoneEntry` describing the
                           zone declaration.
 
@@ -875,7 +907,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}.conf".format(
             cfg.bind_conf_dropin_dir, entry.name,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
         rendered_block = _render_bind_zone_block(entry=entry)
 
         if self._config.dry_run:
@@ -888,29 +920,36 @@ class DnsServerManager(BaseFeatureManager):
             return rtnval
 
         existing = self._read_file(path=dropin_path)
-        if existing is not None and existing == rendered_block:
-            rtnval = DnsActionResult(
-                status=DnsActionStatus.SKIPPED,
-                detail="zone_definition_unchanged",
-                command=list(command),
+        dropin_unchanged = existing is not None and existing == rendered_block
+        if dropin_unchanged:
+            # An up-to-date drop-in is only SKIPPED when named.conf
+            # still includes it; a missing include is repaired below
+            # (and named reloaded), or named would not serve the zone.
+            include_present = self._bind_include_present(
+                dropin_path=dropin_path,
+            )
+            if include_present:
+                rtnval = DnsActionResult(
+                    status=DnsActionStatus.SKIPPED,
+                    detail="zone_definition_unchanged",
+                    command=list(command),
+                    zone=entry.name,
+                )
+                return rtnval
+        else:
+            dropin_failure = self._write_bind_dropin(
+                dropin_path=dropin_path,
+                rendered_block=rendered_block,
                 zone=entry.name,
             )
-            return rtnval
+            if dropin_failure is not None:
+                return dropin_failure
 
-        write_result = self._write_file(
-            path=dropin_path, content=rendered_block,
+        include_failure = self._ensure_bind_include(
+            dropin_path=dropin_path, zone=entry.name,
         )
-        if write_result.status != DnsActionStatus.SUCCESS:
-            rtnval = DnsActionResult(
-                status=write_result.status,
-                detail=dropin_path,
-                exit_code=write_result.exit_code,
-                stdout=write_result.stdout,
-                stderr=write_result.stderr,
-                command=write_result.command,
-                zone=entry.name,
-            )
-            return rtnval
+        if include_failure is not None:
+            return include_failure
 
         # Trigger a reload so the new declaration becomes live.
         zone_files: list = []
@@ -926,6 +965,231 @@ class DnsServerManager(BaseFeatureManager):
             command=reload_result.command,
             zone=entry.name,
         )
+        if rtnval.status != DnsActionStatus.SUCCESS:
+            return rtnval
+
+        if entry.type.lower() in _BIND_LOADED_ZONE_TYPES:
+            # A reload that exits 0 does not prove named knows the
+            # zone; ask named.
+            status_command = [_RNDC, "zonestatus", entry.name]
+            status_result = self._runner.run(
+                list(status_command),
+                elevated=self._config.elevated,
+            )
+            if status_result.exit_code != 0:
+                rtnval = DnsActionResult(
+                    status=DnsActionStatus.FAILED,
+                    detail="zone_not_served",
+                    exit_code=status_result.exit_code,
+                    stdout=status_result.stdout,
+                    stderr=status_result.stderr,
+                    command=list(status_command),
+                    zone=entry.name,
+                )
+                return rtnval
+        return rtnval
+
+    def _write_bind_dropin(
+        self,
+        *,
+        dropin_path: str,
+        rendered_block: str,
+        zone: str,
+    ) -> Optional[DnsActionResult]:
+        """
+            Create the drop-in directory when missing and write the
+            zone declaration into ``dropin_path``.
+
+            :param dropin_path: Absolute path of the zone drop-in.
+            :param rendered_block: The rendered zone declaration.
+            :param zone: The zone name to echo onto a failure result.
+
+            :returns: ``None`` on success; a ``FAILED``
+                      :class:`DnsActionResult` otherwise.
+        """
+        cfg = self._typed_config()
+        mkdir_command = [_MKDIR, "-p", cfg.bind_conf_dropin_dir]
+        mkdir_result = self._runner.run(
+            list(mkdir_command),
+            elevated=self._config.elevated,
+        )
+        if mkdir_result.exit_code != 0:
+            rtnval: Optional[DnsActionResult] = DnsActionResult(
+                status=DnsActionStatus.FAILED,
+                detail=cfg.bind_conf_dropin_dir,
+                exit_code=mkdir_result.exit_code,
+                stdout=mkdir_result.stdout,
+                stderr=mkdir_result.stderr,
+                command=list(mkdir_command),
+                zone=zone,
+            )
+            return rtnval
+
+        write_result = self._write_file(
+            path=dropin_path, content=rendered_block,
+        )
+        if write_result.status != DnsActionStatus.SUCCESS:
+            rtnval = DnsActionResult(
+                status=write_result.status,
+                detail=dropin_path,
+                exit_code=write_result.exit_code,
+                stdout=write_result.stdout,
+                stderr=write_result.stderr,
+                command=write_result.command,
+                zone=zone,
+            )
+            return rtnval
+
+        rtnval = None
+        return rtnval
+
+    def _bind_include_present(self, *, dropin_path: str) -> bool:
+        """
+            Report whether ``bind_named_conf_path`` holds an
+            ``include "<dropin_path>";`` statement.
+
+            :param dropin_path: Absolute path of the zone drop-in.
+
+            :returns: True when the statement is present; False when it
+                      is not or named.conf is absent.
+
+            :raises FileReadError: When named.conf cannot be read for a
+                                   reason other than being absent.
+        """
+        cfg = self._typed_config()
+        # named.conf is root:named 0640 on RHEL; read it with the
+        # elevation of the write that may follow.
+        existing = read_file_checked(
+            runner=self._runner,
+            path=cfg.bind_named_conf_path,
+            elevated=self._config.elevated,
+        )
+        rtnval = False
+        if existing is not None:
+            rtnval = _has_bind_include(content=existing, path=dropin_path)
+        return rtnval
+
+    def _ensure_bind_include(
+        self,
+        *,
+        dropin_path: str,
+        zone: str,
+    ) -> Optional[DnsActionResult]:
+        """
+            Make sure ``bind_named_conf_path`` holds an
+            ``include "<dropin_path>";`` statement.
+
+            :param dropin_path: Absolute path of the zone drop-in.
+            :param zone: The zone name to echo onto a failure result.
+
+            :returns: ``None`` when the statement is present or was
+                      added; a ``FAILED`` :class:`DnsActionResult`
+                      when named.conf is absent or could not be
+                      written.
+
+            :raises FileReadError: When named.conf cannot be read for a
+                                   reason other than being absent.
+        """
+        cfg = self._typed_config()
+        conf_path = cfg.bind_named_conf_path
+        write_command = atomic_write_command(path=conf_path)
+
+        # named.conf is root:named 0640 on RHEL; read it with the
+        # elevation of the write that may follow.
+        existing = read_file_checked(
+            runner=self._runner,
+            path=conf_path,
+            elevated=self._config.elevated,
+        )
+        if existing is None:
+            rtnval: Optional[DnsActionResult] = DnsActionResult(
+                status=DnsActionStatus.FAILED,
+                detail="named_conf_missing",
+                stderr="{} does not exist; cannot include {}".format(
+                    conf_path, dropin_path,
+                ),
+                command=list(write_command),
+                zone=zone,
+            )
+            return rtnval
+
+        if _has_bind_include(content=existing, path=dropin_path):
+            rtnval = None
+            return rtnval
+
+        new_content = existing
+        if len(new_content) > 0 and not new_content.endswith("\n"):
+            new_content = new_content + "\n"
+        new_content = new_content + _render_bind_include(path=dropin_path)
+
+        write_result = self._write_file(path=conf_path, content=new_content)
+        if write_result.status != DnsActionStatus.SUCCESS:
+            rtnval = DnsActionResult(
+                status=write_result.status,
+                detail=conf_path,
+                exit_code=write_result.exit_code,
+                stdout=write_result.stdout,
+                stderr=write_result.stderr,
+                command=write_result.command,
+                zone=zone,
+            )
+            return rtnval
+
+        rtnval = None
+        return rtnval
+
+    def _remove_bind_include(
+        self,
+        *,
+        dropin_path: str,
+        zone: str,
+    ) -> Optional[DnsActionResult]:
+        """
+            Strip the ``include "<dropin_path>";`` statement from
+            ``bind_named_conf_path``.  An include that names a file
+            that no longer exists makes named refuse its
+            configuration, so the statement goes before the drop-in.
+
+            :param dropin_path: Absolute path of the zone drop-in.
+            :param zone: The zone name to echo onto a failure result.
+
+            :returns: ``None`` when the statement is absent or was
+                      removed; a ``FAILED`` :class:`DnsActionResult`
+                      when named.conf could not be written.
+
+            :raises FileReadError: When named.conf cannot be read for a
+                                   reason other than being absent.
+        """
+        cfg = self._typed_config()
+        conf_path = cfg.bind_named_conf_path
+
+        existing = read_file_checked(
+            runner=self._runner,
+            path=conf_path,
+            elevated=self._config.elevated,
+        )
+        if existing is None:
+            rtnval: Optional[DnsActionResult] = None
+            return rtnval
+        if not _has_bind_include(content=existing, path=dropin_path):
+            rtnval = None
+            return rtnval
+
+        new_content = _strip_bind_include(content=existing, path=dropin_path)
+        write_result = self._write_file(path=conf_path, content=new_content)
+        if write_result.status != DnsActionStatus.SUCCESS:
+            rtnval = DnsActionResult(
+                status=DnsActionStatus.FAILED,
+                detail=conf_path,
+                exit_code=write_result.exit_code,
+                stdout=write_result.stdout,
+                stderr=write_result.stderr,
+                command=write_result.command,
+                zone=zone,
+            )
+            return rtnval
+
+        rtnval = None
         return rtnval
 
     def remove_zone(self, *, name: str) -> DnsActionResult:
@@ -974,6 +1238,12 @@ class DnsServerManager(BaseFeatureManager):
                 zone=name,
             )
             return rtnval
+
+        include_failure = self._remove_bind_include(
+            dropin_path=dropin_path, zone=name,
+        )
+        if include_failure is not None:
+            return include_failure
 
         if dropin_present:
             dropin_rm = self._rm_file(path=dropin_path)
@@ -1177,7 +1447,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}".format(
             cfg.unbound_dropin_dir, cfg.unbound_dropin_basename,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
         rendered_block = _render_unbound_block(
             block_kind=block_kind,
             name=name,
@@ -1258,7 +1528,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}".format(
             cfg.unbound_dropin_dir, cfg.unbound_dropin_basename,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
 
         if self._config.dry_run:
             rtnval = DnsActionResult(
@@ -1433,7 +1703,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}".format(
             cfg.dnsmasq_dropin_dir, cfg.dnsmasq_dropin_basename,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
 
         if self._config.dry_run:
             rtnval = DnsActionResult(
@@ -1504,7 +1774,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}".format(
             cfg.dnsmasq_dropin_dir, cfg.dnsmasq_dropin_basename,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
 
         if self._config.dry_run:
             rtnval = DnsActionResult(
@@ -1574,7 +1844,7 @@ class DnsServerManager(BaseFeatureManager):
         dropin_path = "{}/{}".format(
             cfg.dnsmasq_dropin_dir, cfg.dnsmasq_dropin_basename,
         )
-        command = [_TEE, dropin_path]
+        command = atomic_write_command(path=dropin_path)
 
         if self._config.dry_run:
             rtnval = DnsActionResult(
@@ -1761,6 +2031,80 @@ def _render_bind_zone_block(*, entry: ZoneEntry) -> str:
         body_lines.append("    file \"{}\";".format(entry.file_path))
     body_lines.append("};")
     rtnval = "\n".join(body_lines) + "\n"
+    return rtnval
+
+
+def _render_bind_include(*, path: str) -> str:
+    """
+        Render the named.conf statement that pulls in a zone drop-in.
+
+        :param path: Absolute path of the drop-in file.
+
+        :returns: The ``include`` statement, newline-terminated.
+    """
+    rtnval = "include \"{}\";\n".format(path)
+    return rtnval
+
+
+def _bind_include_target(*, line: str) -> Optional[str]:
+    """
+        Return the file named by a named.conf ``include`` statement.
+
+        :param line: One line of named.conf.
+
+        :returns: The included path, or ``None`` when ``line`` is not
+                  an ``include`` statement.
+    """
+    stripped = line.strip()
+    if not stripped.startswith("include"):
+        rtnval: Optional[str] = None
+        return rtnval
+    remainder = stripped[len("include"):]
+    if len(remainder) == 0 or not remainder[0].isspace():
+        rtnval = None
+        return rtnval
+    remainder = remainder.strip()
+    if remainder.endswith(";"):
+        remainder = remainder[:-1].strip()
+    rtnval = remainder.strip("\"")
+    return rtnval
+
+
+def _has_bind_include(*, content: str, path: str) -> bool:
+    """
+        Report whether named.conf ``content`` includes ``path``.
+
+        :param content: The named.conf body.
+        :param path: Absolute path of the drop-in file.
+
+        :returns: True when an ``include "<path>";`` line is present.
+    """
+    rtnval = False
+    for raw_line in content.splitlines():
+        if _bind_include_target(line=raw_line) == path:
+            rtnval = True
+            break
+    return rtnval
+
+
+def _strip_bind_include(*, content: str, path: str) -> str:
+    """
+        Remove every ``include "<path>";`` line from named.conf
+        ``content``, leaving all other lines as they are.
+
+        :param content: The named.conf body.
+        :param path: Absolute path of the drop-in file.
+
+        :returns: The body without the matching lines.
+    """
+    kept_lines: list = []
+    for raw_line in content.splitlines():
+        if _bind_include_target(line=raw_line) == path:
+            continue
+        kept_lines.append(raw_line)
+    rtnval = "\n".join(kept_lines)
+    if len(rtnval) > 0 and not rtnval.endswith("\n"):
+        rtnval = rtnval + "\n"
     return rtnval
 
 

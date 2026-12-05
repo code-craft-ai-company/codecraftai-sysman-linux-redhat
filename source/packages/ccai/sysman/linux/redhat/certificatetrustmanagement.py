@@ -25,6 +25,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -33,7 +35,6 @@ from ccai.sysman.linux.redhat.featurebase import (
 # ----------------------------------------------------------------------
 
 _CAT = "cat"
-_TEE = "tee"
 _LS = "ls"
 _RM = "rm"
 _OPENSSL = "openssl"
@@ -41,6 +42,17 @@ _UPDATE_CA_TRUST = "update-ca-trust"
 
 _DEFAULT_ANCHORS_DIR = "/etc/pki/ca-trust/source/anchors"
 _DEFAULT_BLOCKLIST_DIR = "/etc/pki/ca-trust/source/blacklist"
+
+# ``update-ca-trust enable|disable|check`` exist only on RHEL 6; from
+# RHEL 7 on the script ignores (or rejects) its arguments and the
+# consolidated trust store is always in effect.  RHEL 6 ships no
+# /etc/os-release, so its absence marks the legacy host.
+_OS_RELEASE_PATH = "/etc/os-release"
+_LEGACY_TRUST_TOGGLE_MAX_MAJOR = 6
+
+# Stable detail token for the trust-store toggles on RHEL >= 7
+# (contracts README section 5: FAILED with a stable token).
+TRUST_STORE_TOGGLE_UNSUPPORTED = "unsupported_on_rhel_7_or_later"
 
 _PEM_BEGIN = "-----BEGIN CERTIFICATE-----"
 _PEM_END = "-----END CERTIFICATE-----"
@@ -181,9 +193,14 @@ class TrustStoreState:
 
         :param enabled: True when the consolidated store is enabled.
         :param raw_status: The raw captured stdout, for diagnostics.
+        :param supported: False on RHEL >= 7, where the store cannot be
+                          queried or toggled (it is always in effect,
+                          so ``enabled`` is True and ``raw_status`` is
+                          empty); ``update-ca-trust check`` is not run.
     """
     enabled: bool
     raw_status: str
+    supported: bool = True
 
 
 # ----------------------------------------------------------------------
@@ -280,7 +297,7 @@ class CertificateTrustManager(BaseFeatureManager):
             Reads ``source_path`` via ``cat``, validates it as a PEM
             certificate via ``openssl x509 -noout -in <path>``, computes
             the SHA-256 fingerprint in pure Python, and writes the
-            payload to ``<anchors_dir>/<name>.pem`` via ``tee``.
+            payload to ``<anchors_dir>/<name>.pem`` via :func:`atomic_write_command` (temp file + ``mv``).
 
             Idempotency: when the destination already exists with
             byte-identical content, returns ``SKIPPED`` without
@@ -391,11 +408,15 @@ class CertificateTrustManager(BaseFeatureManager):
     def enable_trust_store(self) -> CertificateTrustActionResult:
         """
             Enable the consolidated trust store via
-            ``update-ca-trust enable``.
+            ``update-ca-trust enable`` (RHEL 6 only).
 
             Idempotency: queries the current state via
             :meth:`query_trust_state`; returns ``SKIPPED`` when already
             enabled.
+
+            On RHEL >= 7 ``update-ca-trust`` has no ``enable``
+            sub-command; nothing is run and the result is ``FAILED``
+            with ``detail`` :data:`TRUST_STORE_TOGGLE_UNSUPPORTED`.
 
             :returns: The :class:`CertificateTrustActionResult`.
         """
@@ -409,9 +430,13 @@ class CertificateTrustManager(BaseFeatureManager):
     def disable_trust_store(self) -> CertificateTrustActionResult:
         """
             Disable the consolidated trust store via
-            ``update-ca-trust disable``.
+            ``update-ca-trust disable`` (RHEL 6 only).
 
             Idempotency: returns ``SKIPPED`` when already disabled.
+
+            On RHEL >= 7 ``update-ca-trust`` has no ``disable``
+            sub-command; nothing is run and the result is ``FAILED``
+            with ``detail`` :data:`TRUST_STORE_TOGGLE_UNSUPPORTED`.
 
             :returns: The :class:`CertificateTrustActionResult`.
         """
@@ -456,12 +481,28 @@ class CertificateTrustManager(BaseFeatureManager):
             stdout.  Per Property 5, the runner is invoked on every
             call (no caching).
 
+            ``check`` exists only on RHEL 6.  On RHEL >= 7 it is not
+            run: the result is ``TrustStoreState(enabled=True,
+            raw_status="", supported=False)`` (the consolidated store
+            is always in effect there).
+
             :returns: The :class:`TrustStoreState`.
 
             :raises CertTrustQueryError: When the underlying command
                                           returns an unexpected exit
                                           code.
+            :raises FileReadError: When ``/etc/os-release`` cannot be
+                                   read for a reason other than being
+                                   absent.
         """
+        if not self._legacy_trust_toggle_supported():
+            unsupported = TrustStoreState(
+                enabled=True,
+                raw_status="",
+                supported=False,
+            )
+            return unsupported
+
         executable = self._typed_config().update_executable
         command = [executable, "check"]
         run_result = self._runner.run(list(command), elevated=False)
@@ -680,7 +721,7 @@ class CertificateTrustManager(BaseFeatureManager):
             )
             return skipped
 
-        write_command = [_TEE, dest_path]
+        write_command = atomic_write_command(path=dest_path)
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -810,15 +851,35 @@ class CertificateTrustManager(BaseFeatureManager):
             :param sub_command: ``"enable"`` or ``"disable"``.
             :param operation: Operation name for record emission.
 
-            :returns: The :class:`CertificateTrustActionResult`.
+            :returns: The :class:`CertificateTrustActionResult`;
+                      ``FAILED`` with ``detail``
+                      :data:`TRUST_STORE_TOGGLE_UNSUPPORTED` on RHEL
+                      >= 7, where nothing is run.
         """
+        executable = self._typed_config().update_executable
+        command = [executable, sub_command]
+
+        if not self._legacy_trust_toggle_supported():
+            err_msg = (
+                "'update-ca-trust {}' exists only on RHEL 6; from RHEL 7 on the "
+                "consolidated trust store is always in effect and cannot be "
+                "toggled.".format(sub_command)
+            )
+            unsupported = self._build_result(
+                status=CertTrustActionStatus.FAILED,
+                name=None,
+                path=None,
+                command=None,
+                detail=TRUST_STORE_TOGGLE_UNSUPPORTED,
+                error=err_msg,
+            )
+            self._emit_record(result=unsupported, operation=operation)
+            return unsupported
+
         try:
             current = self.query_trust_state()
         except CertTrustQueryError:
             current = None
-
-        executable = self._typed_config().update_executable
-        command = [executable, sub_command]
 
         if current is not None and current.enabled == desired_enabled:
             skipped = self._build_result(
@@ -839,6 +900,32 @@ class CertificateTrustManager(BaseFeatureManager):
     # ------------------------------------------------------------------
     # Internal helpers — read / parse
     # ------------------------------------------------------------------
+
+    def _legacy_trust_toggle_supported(self) -> bool:
+        """
+            Report whether the target still has the RHEL 6
+            ``update-ca-trust enable|disable|check`` sub-commands.
+
+            RHEL 6 ships no ``/etc/os-release``; a host without it, or
+            whose ``VERSION_ID`` major number is 6 or lower, is a legacy
+            host.  Any other host (RHEL 7 and later, Fedora, ...) is not.
+
+            :returns: True on a legacy (RHEL <= 6) host.
+
+            :raises FileReadError: When ``/etc/os-release`` cannot be
+                                   read for a reason other than being
+                                   absent.
+        """
+        content = read_file_checked(
+            runner=self._runner, path=_OS_RELEASE_PATH, elevated=False,
+        )
+        if content is None:
+            rtnval = True
+            return rtnval
+
+        major = _parse_os_release_major(content=content)
+        rtnval = major is not None and major <= _LEGACY_TRUST_TOGGLE_MAX_MAJOR
+        return rtnval
 
     def _typed_config(self) -> CertificateTrustManagerConfig:
         """
@@ -1198,6 +1285,27 @@ def _compute_fingerprint(*, pem: str) -> Optional[str]:
         cursor += 2
     rtnval = ":".join(chunks)
     return rtnval
+
+
+def _parse_os_release_major(*, content: str) -> Optional[int]:
+    """
+        Return the major number of ``VERSION_ID`` in ``/etc/os-release``
+        content (``VERSION_ID="9.4"`` -> 9), or ``None`` when it is
+        missing or not numeric.
+
+        :param content: The file content.
+    """
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line.startswith("VERSION_ID="):
+            continue
+        value = line[len("VERSION_ID="):].strip().strip('"').strip("'")
+        major_text = value.split(".", 1)[0]
+        if major_text.isdigit():
+            rtnval: Optional[int] = int(major_text)
+            return rtnval
+        return None
+    return None
 
 
 def _parse_trust_check_output(*, stdout: str) -> bool:

@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.runners.models import RunResult
 from ccai.sysman.linux.redhat.scheduledtasks import (
     CronJobEntry,
@@ -70,7 +71,7 @@ def test_add_cron_job_writes_drop_in():
     )
     result = mgr.add_cron_job(entry)
     testbase.assert_true(result.success)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("0 2 * * * root /usr/local/bin/backup.sh" in tee_calls[0]["stdin"])
     return
@@ -98,7 +99,7 @@ def test_add_cron_job_skipped_when_content_matches():
     )
     result = mgr.add_cron_job(entry)
     testbase.assert_true(result.success)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     return
 
@@ -132,9 +133,9 @@ def test_add_systemd_timer_writes_units():
         exec_start="/usr/local/bin/app-run.sh",
     ))
     testbase.assert_true(result.success)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 2)
-    paths = [c["args"][1] for c in tee_calls]
+    paths = [c["args"][-1] for c in tee_calls]
     testbase.assert_true("/etc/systemd/system/app.service" in paths)
     testbase.assert_true("/etc/systemd/system/app.timer" in paths)
     enable_calls = [
@@ -208,4 +209,55 @@ def test_invalid_name_raises_value_error():
     except ValueError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+def test_remove_systemd_timer_tolerates_missing_unit():
+    """
+        MYT-618: removing a timer systemd does not know succeeds and
+        does not try to stop or disable it.
+    """
+    runner = _MockRunner()
+    runner.results[("systemctl", "is-active", "gone.timer")] = RunResult(
+        exit_code=3, stdout="inactive\n", stderr="", command=["systemctl"],
+    )
+    runner.results[("systemctl", "is-enabled", "gone.timer")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="Failed to get unit file state for gone.timer: No such file or directory",
+        command=["systemctl"],
+    )
+    mgr = ScheduledTaskManager(runner, ScheduledTaskConfig(elevated=True))
+    result = mgr.remove_systemd_timer("gone")
+    testbase.assert_true(result.success)
+    stop_or_disable = [
+        c for c in runner.calls
+        if c["args"][:2] in (["systemctl", "stop"], ["systemctl", "disable"])
+    ]
+    testbase.assert_equal(stop_or_disable, [])
+    return
+
+
+def test_remove_systemd_timer_reports_rm_failure():
+    """
+        MYT-618: when the unit files cannot be removed the result is
+        success=False with the error text.
+    """
+    runner = _MockRunner()
+    runner.results[("systemctl", "is-active", "app.timer")] = RunResult(
+        exit_code=0, stdout="active\n", stderr="", command=["systemctl"],
+    )
+    runner.results[("systemctl", "is-enabled", "app.timer")] = RunResult(
+        exit_code=0, stdout="enabled\n", stderr="", command=["systemctl"],
+    )
+    runner.results[(
+        "rm", "-f",
+        "/etc/systemd/system/app.timer", "/etc/systemd/system/app.service",
+    )] = RunResult(
+        exit_code=1, stdout="", stderr="rm: cannot remove: Read-only file system",
+        command=["rm"],
+    )
+    mgr = ScheduledTaskManager(runner, ScheduledTaskConfig(elevated=True))
+    result = mgr.remove_systemd_timer("app")
+    testbase.assert_false(result.success)
+    testbase.assert_equal(result.error, "rm: cannot remove: Read-only file system")
     return

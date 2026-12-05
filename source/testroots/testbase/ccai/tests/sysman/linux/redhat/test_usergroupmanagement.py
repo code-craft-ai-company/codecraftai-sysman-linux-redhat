@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.runners.models import RunResult
 from ccai.sysman.linux.redhat.usergroupmanagement import (
     ActionStatus,
@@ -343,9 +344,19 @@ def test_user_add_ssh_key_writes_keys_file():
     um = UserManager(runner, UserGroupManagerConfig(elevated=True))
     result = um.add_ssh_key("joe", "ssh-ed25519 NEW user@host")
     testbase.assert_equal(result.status, ActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
-    testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_true("ssh-ed25519 NEW user@host" in tee_calls[0]["stdin"])
+    # MYT-023 / MYT-106 / D38: the key file is written atomically, as
+    # the account owner (sudo -u joe), with the content on stdin.
+    write_calls = [
+        c for c in runner.calls if is_atomic_write_command(command=c["args"])
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    testbase.assert_equal(
+        write_calls[0]["args"][:5], ["sudo", "-n", "-u", "joe", "--"],
+    )
+    testbase.assert_equal(
+        write_calls[0]["args"][-1], "/home/joe/.ssh/authorized_keys",
+    )
+    testbase.assert_true("ssh-ed25519 NEW user@host" in write_calls[0]["stdin"])
     return
 
 
@@ -471,4 +482,125 @@ def test_set_password_raises_without_credential():
     except ValueError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-183 / MYT-023 / MYT-476
+# ----------------------------------------------------------------------
+
+
+def test_unlock_runs_when_passwd_reports_lk():
+    """
+        MYT-183: RHEL's ``passwd -S`` reports a locked account as
+        ``LK``; unlock() must run ``usermod -U`` for it.
+    """
+    runner = _MockRunner()
+    runner.results[("passwd", "-S", "joe")] = RunResult(
+        exit_code=0,
+        stdout="joe LK 2024-01-01 0 99999 7 -1 (Password locked.)",
+        stderr="",
+        command=["passwd"],
+    )
+    um = UserManager(runner, UserGroupManagerConfig(elevated=True))
+    result = um.unlock("joe")
+    testbase.assert_equal(result.status, ActionStatus.SUCCESS)
+    testbase.assert_equal(runner.calls[-1]["args"], ["usermod", "-U", "joe"])
+    return
+
+
+def test_add_ssh_key_refuses_symlinked_authorized_keys():
+    """
+        MYT-023: when authorized_keys is a symbolic link the verb
+        refuses before anything is read or written through it.
+    """
+    runner = _MockRunner()
+    runner.results[("getent", "passwd", "joe")] = _user_row("joe")
+    runner.results[("passwd", "-S", "joe")] = RunResult(
+        exit_code=0, stdout="joe P 2024-01-01 0 99999 7 -1", stderr="",
+        command=["passwd"],
+    )
+    runner.results[("stat", "-c", "%F|%u|%h", "/home/joe/.ssh")] = RunResult(
+        exit_code=0, stdout="directory|1000|2\n", stderr="", command=["stat"],
+    )
+    runner.results[(
+        "stat", "-c", "%F|%u|%h", "/home/joe/.ssh/authorized_keys",
+    )] = RunResult(
+        exit_code=0, stdout="symbolic link|1000|1\n", stderr="", command=["stat"],
+    )
+    um = UserManager(runner, UserGroupManagerConfig(elevated=True))
+    result = um.add_ssh_key("joe", "ssh-ed25519 NEW user@host")
+    testbase.assert_equal(result.status, ActionStatus.FAILED)
+    touched = [
+        c for c in runner.calls
+        if c["args"][0] in ("cat", "tee", "chmod", "chown", "mkdir", "sudo", "sh")
+    ]
+    testbase.assert_equal(touched, [])
+    return
+
+
+def test_add_ssh_key_refuses_ssh_dir_owned_by_another_user():
+    """
+        MYT-023: a ``.ssh`` that belongs to neither the user nor root
+        is refused.
+    """
+    runner = _MockRunner()
+    runner.results[("getent", "passwd", "joe")] = _user_row("joe")
+    runner.results[("passwd", "-S", "joe")] = RunResult(
+        exit_code=0, stdout="joe P 2024-01-01 0 99999 7 -1", stderr="",
+        command=["passwd"],
+    )
+    runner.results[("stat", "-c", "%F|%u|%h", "/home/joe/.ssh")] = RunResult(
+        exit_code=0, stdout="directory|1234|2\n", stderr="", command=["stat"],
+    )
+    um = UserManager(runner, UserGroupManagerConfig(elevated=True))
+    result = um.add_ssh_key("joe", "ssh-ed25519 NEW user@host")
+    testbase.assert_equal(result.status, ActionStatus.FAILED)
+    write_calls = [
+        c for c in runner.calls if is_atomic_write_command(command=c["args"])
+    ]
+    testbase.assert_equal(len(write_calls), 0)
+    return
+
+
+def test_add_ssh_key_writes_as_the_account_owner():
+    """
+        MYT-023 / D38: every write step runs as the account owner
+        (``sudo -n -u joe --``), so a link planted in the home directory
+        cannot redirect it; the files are created by the owner, so no
+        root ``chown`` is issued (MYT-476's uid:gid ownership follows by
+        construction).
+    """
+    runner = _MockRunner()
+    runner.results[("getent", "passwd", "joe")] = RunResult(
+        exit_code=0,
+        stdout="joe:x:1000:2000:Joe User:/home/joe:/bin/bash\n",
+        stderr="",
+        command=["getent"],
+    )
+    runner.results[("passwd", "-S", "joe")] = RunResult(
+        exit_code=0, stdout="joe P 2024-01-01 0 99999 7 -1", stderr="",
+        command=["passwd"],
+    )
+    runner.results[("cat", "/home/joe/.ssh/authorized_keys")] = _absent()
+    um = UserManager(runner, UserGroupManagerConfig(elevated=True))
+    result = um.add_ssh_key("joe", "ssh-ed25519 NEW user@host")
+    testbase.assert_equal(result.status, ActionStatus.SUCCESS)
+
+    chown_calls = [c["args"] for c in runner.calls if "chown" in c["args"]]
+    testbase.assert_equal(chown_calls, [])
+    as_user = ["sudo", "-n", "-u", "joe", "--"]
+    write_steps = [c["args"] for c in runner.calls if c["args"][:5] == as_user]
+    testbase.assert_equal(write_steps[0], as_user + ["mkdir", "-p", "/home/joe/.ssh"])
+    testbase.assert_equal(write_steps[1], as_user + ["chmod", "0700", "/home/joe/.ssh"])
+    testbase.assert_true(is_atomic_write_command(command=write_steps[2]))
+    testbase.assert_equal(
+        write_steps[3], as_user + ["chmod", "0600", "/home/joe/.ssh/authorized_keys"],
+    )
+    testbase.assert_equal(len(write_steps), 4)
+    root_writes = [
+        c for c in runner.calls
+        if c["args"][0] in ("mkdir", "chmod", "tee", "sh")
+    ]
+    testbase.assert_equal(root_writes, [])
     return

@@ -32,14 +32,16 @@ class ProcessManagerConfig(FeatureConfig):
 @dataclass
 class ProcessInfo:
     """
-        Per-process information record from ``ps``.
+        Per-process information record from ``ps``.  ``nice`` is None
+        for a process in a scheduling class without a nice value
+        (real-time, deadline, idle), for which ``ps`` prints ``-``.
     """
     pid: int
     ppid: int
     uid: int
     user: str
     stat: str
-    nice: int
+    nice: Optional[int]
     rss: int
     comm: str
     args: str
@@ -294,6 +296,10 @@ class ProcessManager(BaseFeatureManager):
         )
 
 
+# What ps prints in the NI column when the process has no nice value.
+_PS_NO_NICE = "-"
+
+
 def _parse_ps_output(*, stdout: str) -> list[ProcessInfo]:
     """
         Parse ``ps -eo pid=,ppid=,uid=,user=,stat=,nice=,rss=,comm=,args=`` output.
@@ -310,10 +316,17 @@ def _parse_ps_output(*, stdout: str) -> list[ProcessInfo]:
             pid = int(tokens[0])
             ppid = int(tokens[1])
             uid = int(tokens[2])
-            nice = int(tokens[5])
             rss = int(tokens[6])
         except ValueError:
             continue
+        # ps prints "-" in the NI column for real-time / deadline /
+        # idle scheduling classes; such a process must still be listed.
+        nice: Optional[int] = None
+        if tokens[5] != _PS_NO_NICE:
+            try:
+                nice = int(tokens[5])
+            except ValueError:
+                continue
         info = ProcessInfo(
             pid=pid,
             ppid=ppid,

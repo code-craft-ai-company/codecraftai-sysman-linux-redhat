@@ -9,11 +9,17 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
+from ccai.sysman.linux.redhat.featurebase import redact_recorded_command
 from ccai.sysman.linux.redhat.runners.models import ExecutionContext, RunResult
 from ccai.sysman.linux.redhat.storage.base import CommandLogEntry, ICommandStorage
 
 
 LOGGER = logging.getLogger(__name__)
+
+# Stored in place of the stdout of a command that was fed a payload on
+# stdin.  File writes go through ``tee <path>``, which echoes the whole
+# payload (tokens, key material, configuration bodies) to stdout.
+STDIN_FED_STDOUT_PLACEHOLDER = "<stdout not logged: the command was fed a payload on stdin>"
 
 _METADATA_ENTRY_ID_KEY = "persistence.entry_id"
 _METADATA_START_TIME_KEY = "persistence.start_time"
@@ -82,7 +88,7 @@ class PersistenceAspect:
 
         entry = CommandLogEntry(
             entry_id=entry_id,
-            command=list(context.args),
+            command=redact_recorded_command(command=list(context.args)),
             cwd=context.cwd,
             env=logged_env,
             timestamp_start=start_time,
@@ -123,6 +129,20 @@ class PersistenceAspect:
                 exit_code=result.exit_code,
                 stdout="",
                 stderr="",
+                command=result.command,
+                timed_out=result.timed_out,
+                dry_run=result.dry_run,
+                duration_ms=result.duration_ms,
+                retry_count=result.retry_count,
+                transport=result.transport,
+            )
+        elif getattr(context, "has_stdin", False) and len(result.stdout) > 0:
+            # Never copy the echo of a stdin payload into the log; the
+            # result handed back to the caller is left as it is.
+            logged_result = RunResult(
+                exit_code=result.exit_code,
+                stdout=STDIN_FED_STDOUT_PLACEHOLDER,
+                stderr=result.stderr,
                 command=result.command,
                 timed_out=result.timed_out,
                 dry_run=result.dry_run,

@@ -11,6 +11,7 @@ from ccai import testbase
 
 from ccai.errors.exceptions import SemanticError
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.dnsservermanagement import (
     DnsActionStatus,
     DnsBackendMismatchError,
@@ -24,7 +25,10 @@ from ccai.sysman.linux.redhat.dnsservermanagement import (
     _parse_bind_zone_block,
     _parse_unbound_blocks,
     _parse_version_from_rndc_status,
+    _has_bind_include,
+    _render_bind_include,
     _render_bind_zone_block,
+    _strip_bind_include,
     _render_unbound_block,
     _strip_dnsmasq_lines,
     _upsert_dnsmasq_lines,
@@ -664,8 +668,8 @@ def test_define_zone_writes_drop_in_and_reloads():
     tee_calls = [
         call for call in runner.calls
         if len(call["args"]) >= 2
-        and call["args"][0] == "tee"
-        and call["args"][1] == "/etc/named/zones.d/example.com.conf"
+        and is_atomic_write_command(command=call["args"])
+        and call["args"][-1] == "/etc/named/zones.d/example.com.conf"
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("zone \"example.com\"" in tee_calls[0]["stdin"])
@@ -683,7 +687,7 @@ def test_define_zone_writes_drop_in_and_reloads():
 def test_define_zone_skipped_when_drop_in_matches():
     """
         define_zone() returns SKIPPED when the drop-in already
-        contains the canonical block.
+        contains the canonical block and named.conf includes it.
     """
     runner = _MockRunner()
     entry = ZoneEntry(
@@ -697,13 +701,19 @@ def test_define_zone_skipped_when_drop_in_matches():
         path="/etc/named/zones.d/example.com.conf",
         body=rendered,
     )
+    # MYT-181 / D38: SKIPPED requires the include to be in place too.
+    _seed_cat(
+        runner,
+        path="/etc/named.conf",
+        body="include \"/etc/named/zones.d/example.com.conf\";\n",
+    )
     config = DnsServerManagerConfig(backend=DnsServerBackend.BIND)
     manager = DnsServerManager(runner=runner, config=config)
     result = manager.define_zone(entry=entry)
     testbase.assert_equal(result.status, DnsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if len(call["args"]) >= 1 and call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -861,7 +871,7 @@ def test_write_zone_file_idempotent():
     testbase.assert_equal(result.status, DnsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -887,11 +897,11 @@ def test_write_zone_file_writes_when_changed():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(
-        tee_calls[0]["args"], ["tee", "/var/named/example.com.db"],
+        tee_calls[0]["args"], atomic_write_command(path="/var/named/example.com.db"),
     )
     testbase.assert_equal(tee_calls[0]["stdin"], "new\n")
     testbase.assert_true(tee_calls[0]["elevated"])
@@ -925,7 +935,7 @@ def test_add_forward_zone_writes_block_and_reloads():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
@@ -967,7 +977,7 @@ def test_add_forward_zone_skipped_when_unchanged():
     testbase.assert_equal(result.status, DnsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -999,7 +1009,7 @@ def test_remove_forward_zone_strips_block():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     new_body = tee_calls[0]["stdin"]
@@ -1043,7 +1053,7 @@ def test_add_stub_zone_writes_stub_addr_lines():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
@@ -1081,7 +1091,7 @@ def test_set_static_host_writes_host_record_and_restarts():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
@@ -1142,7 +1152,7 @@ def test_remove_static_host_strips_directive_and_restarts():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     new_body = tee_calls[0]["stdin"]
@@ -1174,7 +1184,7 @@ def test_set_forwarder_domain_writes_server_lines():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
@@ -1210,7 +1220,7 @@ def test_remove_forwarder_domain_strips_directives():
     testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     new_body = tee_calls[0]["stdin"]
@@ -1231,9 +1241,9 @@ def test_define_zone_failure_propagates_runner_error():
     """
     runner = _MockRunner()
     _seed_cat(runner, path="/etc/named/zones.d/example.com.conf", body=None)
-    runner.results[("tee", "/etc/named/zones.d/example.com.conf")] = RunResult(
+    runner.results[tuple(atomic_write_command(path="/etc/named/zones.d/example.com.conf"))] = RunResult(
         exit_code=2, stdout="", stderr="permission denied",
-        command=["tee", "/etc/named/zones.d/example.com.conf"],
+        command=atomic_write_command(path="/etc/named/zones.d/example.com.conf"),
     )
     config = DnsServerManagerConfig(backend=DnsServerBackend.BIND)
     manager = DnsServerManager(runner=runner, config=config)
@@ -1404,4 +1414,259 @@ def test_parse_version_from_rndc_status_handles_lowercase():
 
     parsed_missing = _parse_version_from_rndc_status(text="hello world\n")
     testbase.assert_true(parsed_missing is None)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-181: BIND reads a zone drop-in only through an include statement
+# ----------------------------------------------------------------------
+
+
+_NAMED_CONF_BODY = (
+    "options {\n"
+    "    directory \"/var/named\";\n"
+    "};\n"
+)
+
+
+def test_define_zone_adds_include_to_named_conf():
+    """
+        define_zone() creates the drop-in directory and appends an
+        ``include`` statement for the drop-in to named.conf, keeping
+        the existing content.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    _seed_cat(runner, path="/etc/named/zones.d/example.com.conf", body=None)
+    _seed_cat(runner, path="/etc/named.conf", body=_NAMED_CONF_BODY)
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    entry = ZoneEntry(
+        name="example.com",
+        type="master",
+        file_path="/var/named/example.com.db",
+    )
+    result = manager.define_zone(entry=entry)
+    testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
+
+    mkdir_calls = [
+        call for call in runner.calls
+        if call["args"] == ["mkdir", "-p", "/etc/named/zones.d"]
+    ]
+    testbase.assert_equal(len(mkdir_calls), 1)
+
+    conf_writes = [
+        call for call in runner.calls
+        if call["args"] == atomic_write_command(path="/etc/named.conf")
+    ]
+    testbase.assert_equal(len(conf_writes), 1)
+    written = conf_writes[0]["stdin"]
+    testbase.assert_true(written.startswith(_NAMED_CONF_BODY))
+    testbase.assert_true(
+        "include \"/etc/named/zones.d/example.com.conf\";" in written
+    )
+    return
+
+
+def test_define_zone_does_not_repeat_existing_include():
+    """
+        named.conf is left alone when it already includes the drop-in.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    _seed_cat(runner, path="/etc/named/zones.d/example.com.conf", body=None)
+    _seed_cat(
+        runner,
+        path="/etc/named.conf",
+        body=_NAMED_CONF_BODY + "include \"/etc/named/zones.d/example.com.conf\";\n",
+    )
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    entry = ZoneEntry(
+        name="example.com",
+        type="master",
+        file_path="/var/named/example.com.db",
+    )
+    result = manager.define_zone(entry=entry)
+    testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
+    conf_writes = [
+        call for call in runner.calls
+        if call["args"] == atomic_write_command(path="/etc/named.conf")
+    ]
+    testbase.assert_equal(len(conf_writes), 0)
+    return
+
+
+def test_define_zone_failed_when_named_does_not_serve_zone():
+    """
+        A reload that exits 0 is not proof: when ``rndc zonestatus``
+        does not know the zone, define_zone() reports FAILED.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    _seed_cat(runner, path="/etc/named/zones.d/example.com.conf", body=None)
+    _seed_cat(runner, path="/etc/named.conf", body=_NAMED_CONF_BODY)
+    runner.results[("rndc", "zonestatus", "example.com")] = RunResult(
+        exit_code=1, stdout="", stderr="rndc: 'zonestatus' failed: not found",
+        command=["rndc", "zonestatus", "example.com"],
+    )
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    entry = ZoneEntry(
+        name="example.com",
+        type="master",
+        file_path="/var/named/example.com.db",
+    )
+    result = manager.define_zone(entry=entry)
+    testbase.assert_equal(result.status, DnsActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "zone_not_served")
+    return
+
+
+def test_define_zone_failed_when_named_conf_is_missing():
+    """
+        Without a named.conf to hold the include statement the zone
+        cannot be served: FAILED, and no reload is attempted.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    _seed_cat(runner, path="/etc/named/zones.d/example.com.conf", body=None)
+    _seed_cat(runner, path="/etc/named.conf", body=None)
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    entry = ZoneEntry(
+        name="example.com",
+        type="master",
+        file_path="/var/named/example.com.db",
+    )
+    result = manager.define_zone(entry=entry)
+    testbase.assert_equal(result.status, DnsActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "named_conf_missing")
+    rndc_calls = [
+        call for call in runner.calls
+        if call["args"] == ["rndc", "reload"]
+    ]
+    testbase.assert_equal(len(rndc_calls), 0)
+    return
+
+
+def test_remove_zone_strips_include_before_removing_drop_in():
+    """
+        remove_zone() takes the include statement out of named.conf
+        before it removes the drop-in file it names.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    _seed_test_dash_e(
+        runner, path="/etc/named/zones.d/example.com.conf", exists=True,
+    )
+    _seed_test_dash_e(
+        runner, path="/var/named/example.com.db", exists=True,
+    )
+    _seed_cat(
+        runner,
+        path="/etc/named.conf",
+        body=_NAMED_CONF_BODY + "include \"/etc/named/zones.d/example.com.conf\";\n",
+    )
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    result = manager.remove_zone(name="example.com")
+    testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
+
+    argvs = [call["args"] for call in runner.calls]
+    conf_write_index = argvs.index(atomic_write_command(path="/etc/named.conf"))
+    testbase.assert_equal(runner.calls[conf_write_index]["stdin"], _NAMED_CONF_BODY)
+    rm_indexes = [
+        index for index, argv in enumerate(argvs) if argv[0] == "rm"
+    ]
+    testbase.assert_true(len(rm_indexes) >= 1)
+    testbase.assert_true(conf_write_index < rm_indexes[0])
+    return
+
+
+def test_bind_include_helpers_round_trip():
+    """
+        The include helpers render, detect and strip one statement
+        without touching other lines.
+    """
+    path = "/etc/named/zones.d/example.com.conf"
+    statement = _render_bind_include(path=path)
+    testbase.assert_equal(statement, "include \"{}\";\n".format(path))
+    body = _NAMED_CONF_BODY + statement
+    testbase.assert_true(_has_bind_include(content=body, path=path))
+    testbase.assert_false(_has_bind_include(content=_NAMED_CONF_BODY, path=path))
+    testbase.assert_false(
+        _has_bind_include(content=body, path="/etc/named/zones.d/example.co.conf")
+    )
+    testbase.assert_equal(_strip_bind_include(content=body, path=path), _NAMED_CONF_BODY)
+    return
+
+
+def test_define_zone_unchanged_drop_in_repairs_missing_include():
+    """
+        MYT-181: an up-to-date drop-in whose include statement is
+        missing from named.conf is not SKIPPED: the include is added,
+        named is reloaded and the zone confirmed; the drop-in itself is
+        not rewritten.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    entry = ZoneEntry(
+        name="example.com",
+        type="master",
+        file_path="/var/named/example.com.db",
+    )
+    rendered = _render_bind_zone_block(entry=entry)
+    _seed_cat(
+        runner, path="/etc/named/zones.d/example.com.conf", body=rendered,
+    )
+    _seed_cat(runner, path="/etc/named.conf", body=_NAMED_CONF_BODY)
+    config = DnsServerManagerConfig(
+        backend=DnsServerBackend.BIND, elevated=True,
+    )
+    manager = DnsServerManager(runner=runner, config=config)
+    result = manager.define_zone(entry=entry)
+    testbase.assert_equal(result.status, DnsActionStatus.SUCCESS)
+
+    conf_writes = [
+        call for call in runner.calls
+        if call["args"] == atomic_write_command(path="/etc/named.conf")
+    ]
+    testbase.assert_equal(len(conf_writes), 1)
+    testbase.assert_true(
+        "include \"/etc/named/zones.d/example.com.conf\";"
+        in conf_writes[0]["stdin"]
+    )
+    dropin_writes = [
+        call for call in runner.calls
+        if call["args"] == atomic_write_command(path="/etc/named/zones.d/example.com.conf")
+    ]
+    testbase.assert_equal(len(dropin_writes), 0)
+    status_calls = [
+        call for call in runner.calls
+        if call["args"] == ["rndc", "zonestatus", "example.com"]
+    ]
+    testbase.assert_equal(len(status_calls), 1)
     return

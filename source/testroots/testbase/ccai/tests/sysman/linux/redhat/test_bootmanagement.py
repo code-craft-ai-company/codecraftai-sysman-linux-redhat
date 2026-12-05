@@ -94,3 +94,36 @@ def test_regenerate_config_runs_mkconfig():
         ["grub2-mkconfig", "-o", "/boot/grub2/grub.cfg"],
     )
     return
+
+
+def test_get_default_falls_back_to_grubby_for_entry_id():
+    """
+        MYT-873: on BLS releases saved_entry is an entry id, not an
+        index; the index is then asked of ``grubby --default-index``.
+    """
+    runner = _MockRunner()
+    runner.results[("grub2-editenv", "list")] = RunResult(
+        exit_code=0,
+        stdout="saved_entry=4b0f1c2d3e4f-5.14.0-362.el9.x86_64\nboot_success=1\n",
+        stderr="",
+        command=["grub2-editenv"],
+    )
+    runner.results[("grubby", "--default-index")] = RunResult(
+        exit_code=0, stdout="1\n", stderr="", command=["grubby"],
+    )
+    mgr = BootManager(runner, BootManagerConfig())
+    testbase.assert_equal(mgr.get_default(), 1)
+    return
+
+
+def test_get_default_returns_none_when_no_source_answers():
+    """
+        MYT-873: with no readable grub environment and no grubby
+        answer the result is None.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=1, stdout="", stderr="denied", command=[],
+    ))
+    mgr = BootManager(runner, BootManagerConfig())
+    testbase.assert_equal(mgr.get_default(), None)
+    return

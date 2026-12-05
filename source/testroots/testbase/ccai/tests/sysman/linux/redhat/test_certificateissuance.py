@@ -12,6 +12,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.certificateissuance import (
     AcmeIssuanceSpec,
     AcmeRequiredArgumentError,
@@ -419,7 +420,7 @@ def test_generate_csr_writes_temp_config_and_cleans_up():
     testbase.assert_equal(result.status, CertificateActionStatus.SUCCESS)
     testbase.assert_equal(result.path, "/etc/pki/tls/certs/foo.csr")
 
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     config_payload = tee_calls[0]["stdin"]
     testbase.assert_true("[req]" in config_payload)
@@ -549,7 +550,7 @@ def test_generate_csr_dry_run_does_not_write_or_dispatch():
     )
     result = mgr.generate_csr(spec=_basic_csr_spec())
     testbase.assert_equal(result.status, CertificateActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     rm_calls = [c for c in runner.calls if c["args"][0] == "rm"]
     testbase.assert_equal(len(rm_calls), 0)
@@ -1273,4 +1274,36 @@ def test_credential_unsupported_raises_credential_error():
     except CertificateCredentialError:
         raised = True
     testbase.assert_equal(raised, True)
+    return
+
+
+def test_generate_csr_temp_config_name_is_not_predictable():
+    """
+        MYT-282: the temp openssl config no longer has a name derived
+        from the CSR path and CN; two calls for the same spec use two
+        different names, and the name written is the name passed to
+        ``openssl req -config`` and then removed.
+    """
+    runner = _MockRunner()
+    runner.test_path_existence["/etc/pki/tls/certs/foo.csr"] = False
+    mgr = CertificateIssuanceManager(runner, CertificateIssuanceConfig())
+    mgr.generate_csr(spec=_basic_csr_spec())
+    mgr.generate_csr(spec=_basic_csr_spec())
+
+    tee_paths = [c["args"][-1] for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_paths), 2)
+    testbase.assert_true(tee_paths[0] != tee_paths[1])
+    for tee_path in tee_paths:
+        testbase.assert_true(tee_path.startswith("/tmp/ccai_openssl_"))
+        testbase.assert_true(tee_path.endswith(".cnf"))
+
+    req_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "openssl" and "req" in c["args"]
+    ]
+    first_req = req_calls[0]["args"]
+    config_path = first_req[first_req.index("-config") + 1]
+    testbase.assert_equal(config_path, tee_paths[0])
+    rm_calls = [c for c in runner.calls if c["args"][0] == "rm"]
+    testbase.assert_equal(rm_calls[0]["args"][-1], tee_paths[0])
     return

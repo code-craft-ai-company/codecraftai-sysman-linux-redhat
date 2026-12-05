@@ -4,11 +4,7 @@
 # execution.  Provides higher-level conveniences such as command sequences
 # and script execution without embedding any subprocess logic.
 
-import os
-import tempfile
-
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Callable, Optional
 
 from ccai.sysman.linux.redhat.runners.base import ICommandRunner
@@ -93,6 +89,10 @@ class SequenceResult:
 
 _TIMEOUT_MESSAGE = "Command execution timed out"
 
+# ``run_script`` feeds the script to ``bash -s`` on stdin, so it reaches
+# the host the runner executes on (local or remote) without a temp file.
+_SCRIPT_INVOCATION = ["bash", "-s"]
+
 
 class CommandExecutor:
     """
@@ -143,6 +143,51 @@ class CommandExecutor:
     ) -> CommandResult:
         """
             Execute a single command and return its :class:`CommandResult`.
+
+            Everything happens on the host the runner executes on:
+            ``working_dir`` is checked there (``test -d``, with the
+            command's elevation) and only the caller's ``env`` overrides
+            are handed to the runner (a local runner merges them with
+            its own process environment; a remote one exports only
+            them).
+        """
+        rtnval = self._run_on_target(
+            args=list(args),
+            elevated=elevated,
+            working_dir=working_dir,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            on_output=on_output,
+            on_error=on_error,
+            stdin=None,
+        )
+        return rtnval
+
+    def _run_on_target(
+        self,
+        *,
+        args: list[str],
+        elevated: bool,
+        working_dir: Optional[str],
+        env: Optional[dict[str, str]],
+        timeout_seconds: Optional[float],
+        on_output: Optional[Callable[[str], None]],
+        on_error: Optional[Callable[[str], None]],
+        stdin: Optional[str],
+    ) -> CommandResult:
+        """
+            Shared body of :meth:`run` and :meth:`run_script`.
+
+            :param args: Argument vector for the command.
+            :param elevated: Whether to run with elevated privileges.
+            :param working_dir: Working directory on the target, or None.
+            :param env: The caller's environment overrides, or None.
+            :param timeout_seconds: Timeout in seconds, or None.
+            :param on_output: Callback invoked with captured stdout.
+            :param on_error: Callback invoked with captured stderr.
+            :param stdin: Payload fed to the command's stdin, or None.
+
+            :returns: The :class:`CommandResult`.
         """
         if self._config.dry_run:
             dry_result = CommandResult(
@@ -156,31 +201,49 @@ class CommandExecutor:
             return dry_result
 
         if working_dir is not None:
-            path = Path(working_dir)
-            if not path.is_dir():
+            probe_result = self._runner.run(
+                ["test", "-d", working_dir],
+                elevated=elevated,
+                timeout=timeout_seconds,
+            )
+            if probe_result.exit_code != 0 or probe_result.timed_out:
                 invalid_dir_result = CommandResult(
                     success=False,
                     exit_code=1,
                     stdout="",
                     stderr="working_dir does not exist: {}".format(working_dir),
                     args=list(args),
+                    timed_out=probe_result.timed_out,
                 )
                 return invalid_dir_result
 
-        merged_env: Optional[dict[str, str]] = None
+        caller_env: Optional[dict[str, str]] = None
         if env is not None:
-            merged_env = dict(os.environ)
-            merged_env.update(env)
+            caller_env = dict(env)
 
-        run_result = self._runner.run(
-            list(args),
-            elevated=elevated,
-            cwd=working_dir,
-            env=merged_env,
-            timeout=timeout_seconds,
-            on_output=on_output,
-            on_error=on_error,
-        )
+        # ``stdin`` is passed only when there is a payload, so runners
+        # written against the older keyword set keep working for run().
+        if stdin is None:
+            run_result = self._runner.run(
+                list(args),
+                elevated=elevated,
+                cwd=working_dir,
+                env=caller_env,
+                timeout=timeout_seconds,
+                on_output=on_output,
+                on_error=on_error,
+            )
+        else:
+            run_result = self._runner.run(
+                list(args),
+                elevated=elevated,
+                cwd=working_dir,
+                env=caller_env,
+                timeout=timeout_seconds,
+                on_output=on_output,
+                on_error=on_error,
+                stdin=stdin,
+            )
 
         stderr_text = run_result.stderr
         if run_result.timed_out and len(stderr_text) == 0:
@@ -285,7 +348,13 @@ class CommandExecutor:
         on_error: Optional[Callable[[str], None]] = None,
     ) -> CommandResult:
         """
-            Write a shell script to a temporary file and execute it with bash.
+            Execute a shell script with bash on the host the runner
+            executes on.
+
+            The script is fed to ``bash -s`` on stdin (MYT-105 / D38):
+            no temporary file is written anywhere, so the same call
+            works through a local and a remote runner.  The script
+            therefore cannot read its own stdin.
         """
         if self._config.dry_run:
             dry_result = CommandResult(
@@ -298,30 +367,14 @@ class CommandExecutor:
             )
             return dry_result
 
-        tmp = tempfile.NamedTemporaryFile(
-            prefix="ccai_script_",
-            suffix=".sh",
-            delete=False,
-            mode="w",
-            encoding="utf-8",
+        run_outcome = self._run_on_target(
+            args=list(_SCRIPT_INVOCATION),
+            elevated=elevated,
+            working_dir=working_dir,
+            env=env,
+            timeout_seconds=timeout_seconds,
+            on_output=on_output,
+            on_error=on_error,
+            stdin=script,
         )
-        script_path = tmp.name
-        try:
-            tmp.write(script)
-            tmp.close()
-            os.chmod(script_path, 0o755)
-
-            invocation_args = ["bash", script_path]
-            run_outcome = self.run(
-                invocation_args,
-                elevated=elevated,
-                working_dir=working_dir,
-                env=env,
-                timeout_seconds=timeout_seconds,
-                on_output=on_output,
-                on_error=on_error,
-            )
-        finally:
-            Path(script_path).unlink(missing_ok=True)
-
         return run_outcome

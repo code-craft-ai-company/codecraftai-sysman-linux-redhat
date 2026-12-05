@@ -72,7 +72,11 @@ class FirewallManager(BaseFeatureManager):
         """
             Add ``service`` to ``zone`` (permanent configuration).
         """
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=service, operation="add_service",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if service in info.services:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -93,7 +97,11 @@ class FirewallManager(BaseFeatureManager):
         """
             Remove ``service`` from ``zone`` (permanent configuration).
         """
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=service, operation="remove_service",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if service not in info.services:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -120,7 +128,11 @@ class FirewallManager(BaseFeatureManager):
             Open ``port/protocol`` in ``zone`` (permanent configuration).
         """
         port_spec = "{}/{}".format(port, protocol)
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=port_spec, operation="add_port",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if port_spec in info.ports:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -147,7 +159,11 @@ class FirewallManager(BaseFeatureManager):
             Close ``port/protocol`` in ``zone`` (permanent configuration).
         """
         port_spec = "{}/{}".format(port, protocol)
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=port_spec, operation="remove_port",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if port_spec not in info.ports:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -168,7 +184,11 @@ class FirewallManager(BaseFeatureManager):
         """
             Add a rich rule to ``zone``.
         """
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=rule, operation="add_rich_rule",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if rule in info.rich_rules:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -189,7 +209,11 @@ class FirewallManager(BaseFeatureManager):
         """
             Remove a rich rule from ``zone``.
         """
-        info = self.query_zone(zone)
+        info, probe_failure = self._probe_zone(
+            zone=zone, detail=rule, operation="remove_rich_rule",
+        )
+        if probe_failure is not None:
+            return probe_failure
         if rule not in info.rich_rules:
             return FirewallActionResult(
                 status=FirewallActionStatus.SKIPPED,
@@ -265,6 +289,59 @@ class FirewallManager(BaseFeatureManager):
         state = self.query_state()
         info.is_default = state.default_zone == zone
         return info
+
+    def _probe_zone(
+        self,
+        *,
+        zone: str,
+        detail: Optional[str],
+        operation: str,
+    ) -> "tuple[Optional[ZoneInfo], Optional[FirewallActionResult]]":
+        """
+            Read the state of ``zone`` for the idempotency check of a
+            mutating verb.  Unlike :meth:`query_zone`, a query that
+            fails is NOT turned into an empty zone: deciding "nothing to
+            remove" from a failed query would leave the rule in place
+            while reporting SKIPPED.  The probe runs with the elevation
+            of the mutation, because ``firewall-cmd`` needs
+            authorisation for queries as well.
+
+            The probe reads the PERMANENT configuration
+            (``--permanent``), which is what every mutation changes: a
+            rule added but not yet reloaded is seen, and a runtime-only
+            rule does not make an add SKIP without being persisted.
+
+            :param zone: The zone to read.
+            :param detail: ``detail`` value for a failure result.
+            :param operation: Verb name for the emitted action record.
+
+            :returns: ``(info, None)`` when the query succeeded, or
+                      ``(None, failure)`` with a FAILED result when it
+                      did not.  In dry-run mode a failed query yields an
+                      empty zone so the would-have-been command is
+                      still reported.
+        """
+        command = [
+            "firewall-cmd", "--zone={}".format(zone), "--list-all",
+            "--permanent",
+        ]
+        run_result = self._runner.run(command, elevated=self._config.elevated)
+        if run_result.exit_code != 0:
+            if self._config.dry_run:
+                return ZoneInfo(zone=zone), None
+            failure = FirewallActionResult(
+                status=FirewallActionStatus.FAILED,
+                zone=zone,
+                detail=detail,
+                exit_code=run_result.exit_code,
+                stdout=run_result.stdout,
+                stderr=run_result.stderr,
+                command=list(run_result.command),
+            )
+            self._emit_record(result=failure, operation=operation)
+            return None, failure
+        info = _parse_zone_block(stdout=run_result.stdout, zone=zone)
+        return info, None
 
     def query_all_zones(self) -> list[ZoneInfo]:
         """

@@ -79,6 +79,13 @@ def _state_runner(default_zone: str = "public") -> _MockRunner:
     )] = RunResult(
         exit_code=0, stdout=_PUBLIC_ZONE_OUTPUT, stderr="", command=["firewall-cmd"],
     )
+    # MYT-107 / D38: the idempotency probe of the mutating verbs reads
+    # the permanent configuration.
+    runner.results[(
+        "firewall-cmd", "--zone=public", "--list-all", "--permanent",
+    )] = RunResult(
+        exit_code=0, stdout=_PUBLIC_ZONE_OUTPUT, stderr="", command=["firewall-cmd"],
+    )
     return runner
 
 
@@ -171,4 +178,77 @@ def test_reload_dispatches_command():
     testbase.assert_equal(
         runner.calls[-1]["args"], ["firewall-cmd", "--reload"],
     )
+    return
+
+
+def test_remove_service_failed_when_zone_query_fails():
+    """
+        MYT-107: when the zone cannot be queried, remove_service()
+        reports FAILED instead of deciding there is nothing to remove.
+    """
+    runner = _MockRunner()
+    runner.results[(
+        "firewall-cmd", "--zone=public", "--list-all", "--permanent",
+    )] = RunResult(
+        exit_code=252, stdout="", stderr="FirewallD is not running",
+        command=["firewall-cmd", "--zone=public", "--list-all", "--permanent"],
+    )
+    fm = FirewallManager(runner, FirewallManagerConfig(elevated=True))
+    result = fm.remove_service("ssh", "public")
+    testbase.assert_equal(result.status, FirewallActionStatus.FAILED)
+    testbase.assert_equal(result.exit_code, 252)
+    remove_calls = [
+        c for c in runner.calls
+        if any(a.startswith("--remove-service") for a in c["args"])
+    ]
+    testbase.assert_equal(len(remove_calls), 0)
+    return
+
+
+def test_mutation_probe_uses_configured_elevation():
+    """
+        MYT-107: the idempotency probe of a mutating verb runs with the
+        elevation of the mutation.
+    """
+    runner = _state_runner()
+    fm = FirewallManager(runner, FirewallManagerConfig(elevated=True))
+    fm.add_service("ssh", "public")
+    probe_calls = [c for c in runner.calls if "--list-all" in c["args"]]
+    testbase.assert_equal(len(probe_calls), 1)
+    testbase.assert_true(probe_calls[0]["elevated"])
+    return
+
+
+def test_mutation_probe_reads_permanent_configuration():
+    """
+        MYT-107: the mutations change the permanent configuration only,
+        so the probe reads it too.  A service added permanently but not
+        yet reloaded (absent from the runtime view) is removed, not
+        SKIPPED.
+    """
+    runner = _MockRunner()
+    runner.results[(
+        "firewall-cmd", "--zone=public", "--list-all",
+    )] = RunResult(
+        exit_code=0, stdout="public\n  services: ssh\n", stderr="",
+        command=["firewall-cmd"],
+    )
+    runner.results[(
+        "firewall-cmd", "--zone=public", "--list-all", "--permanent",
+    )] = RunResult(
+        exit_code=0, stdout="public\n  services: ssh http\n", stderr="",
+        command=["firewall-cmd"],
+    )
+    fm = FirewallManager(runner, FirewallManagerConfig(elevated=True))
+    result = fm.remove_service("http", "public")
+    testbase.assert_equal(result.status, FirewallActionStatus.SUCCESS)
+    probe_calls = [c for c in runner.calls if "--list-all" in c["args"]]
+    testbase.assert_equal(
+        probe_calls[0]["args"],
+        ["firewall-cmd", "--zone=public", "--list-all", "--permanent"],
+    )
+    remove_calls = [
+        c for c in runner.calls if "--remove-service=http" in c["args"]
+    ]
+    testbase.assert_equal(len(remove_calls), 1)
     return

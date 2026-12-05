@@ -22,6 +22,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     FeatureActionResult,
     FeatureConfig,
     SanitisedDispatchMixin,
+    atomic_write_command,
 )
 
 
@@ -30,7 +31,6 @@ from ccai.sysman.linux.redhat.featurebase import (
 # ----------------------------------------------------------------------
 
 _CAT = "cat"
-_TEE = "tee"
 _TESTPARM = "testparm"
 _SMBPASSWD = "smbpasswd"
 _PDBEDIT = "pdbedit"
@@ -367,7 +367,7 @@ class SambaServerManager(SanitisedDispatchMixin, BaseFeatureManager):
                       the directive already matches.
         """
         target_path = self._typed_config().smb_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         content = self._read_file(path=target_path)
         if content is None:
@@ -417,7 +417,7 @@ class SambaServerManager(SanitisedDispatchMixin, BaseFeatureManager):
                       the directive is already absent.
         """
         target_path = self._typed_config().smb_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         content = self._read_file(path=target_path)
         if content is None:
@@ -555,7 +555,7 @@ class SambaServerManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`SambaActionResult`.
         """
         target_path = self._typed_config().smb_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         existing = self._read_file(path=target_path)
         existing_content = "" if existing is None else existing
@@ -612,7 +612,7 @@ class SambaServerManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`SambaActionResult`.
         """
         target_path = self._typed_config().smb_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         existing = self._read_file(path=target_path)
         existing_content = "" if existing is None else existing
@@ -649,7 +649,7 @@ class SambaServerManager(SanitisedDispatchMixin, BaseFeatureManager):
             :returns: The :class:`SambaActionResult`.
         """
         target_path = self._typed_config().smb_conf
-        write_command = [_TEE, target_path]
+        write_command = atomic_write_command(path=target_path)
 
         existing = self._read_file(path=target_path)
         if existing is None:

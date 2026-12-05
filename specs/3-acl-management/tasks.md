@@ -76,8 +76,8 @@ All tasks are unchecked — new feature.
 ## Bulk Enumeration
 
 - [ ] 19. Implement `enumerate_acls(root)` — `getfacl -R
-  --absolute-names --omit-header <root>` parsed into `dict[str,
-  AclSet]`
+  --absolute-names <root>` (no `--omit-header`: the `# file:` line
+  keys each block) parsed into `dict[str, AclSet]`
   - _Requirements: 6.1_
 
 - [ ] 20. Implement `enumerate_attrs(root)` — `lsattr -R <root>`

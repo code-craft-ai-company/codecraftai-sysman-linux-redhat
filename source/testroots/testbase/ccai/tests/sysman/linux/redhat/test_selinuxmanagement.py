@@ -140,3 +140,55 @@ def test_add_port_context_dispatches_semanage():
         ["semanage", "port", "-a", "-t", "http_port_t", "-p", "tcp", "8443"],
     )
     return
+
+
+def test_list_port_contexts_parses_all_ports_and_ranges():
+    """
+        MYT-474: ``semanage port -l`` separates ports with ", "; every
+        port of a row is returned and ranges are kept.
+    """
+    stdout = (
+        "SELinux Port Type              Proto    Port Number\n"
+        "\n"
+        "http_port_t                    tcp      80, 81, 443, 488, 8008, 8009, 8443, 9000\n"
+        "unreserved_port_t              tcp      61001-65535, 1024-32767\n"
+    )
+    runner = _MockRunner()
+    runner.results[("semanage", "port", "-l")] = RunResult(
+        exit_code=0, stdout=stdout, stderr="", command=["semanage"],
+    )
+    mgr = SELinuxManager(runner, SELinuxManagerConfig(elevated=True))
+    rules = mgr.list_port_contexts()
+    http_ports = [r.port for r in rules if r.type == "http_port_t"]
+    testbase.assert_equal(http_ports, [80, 81, 443, 488, 8008, 8009, 8443, 9000])
+    ranges = [
+        (r.port, r.port_end) for r in rules if r.type == "unreserved_port_t"
+    ]
+    testbase.assert_equal(ranges, [(61001, 65535), (1024, 32767)])
+    single = [r for r in rules if r.type == "http_port_t"][0]
+    testbase.assert_equal(single.port_end, None)
+    testbase.assert_equal(single.protocol, "tcp")
+    return
+
+
+def test_set_boolean_persistent_runs_even_when_runtime_matches():
+    """
+        MYT-807: getsebool shows the runtime value only; with
+        persistent=True ``setsebool -P`` runs although the runtime
+        value already matches.
+    """
+    runner = _MockRunner()
+    runner.results[("getsebool", "httpd_can_network_connect")] = RunResult(
+        exit_code=0,
+        stdout="httpd_can_network_connect --> on\n",
+        stderr="",
+        command=["getsebool"],
+    )
+    mgr = SELinuxManager(runner, SELinuxManagerConfig(elevated=True))
+    result = mgr.set_boolean("httpd_can_network_connect", True, persistent=True)
+    testbase.assert_equal(result.status, SELinuxActionStatus.SUCCESS)
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["setsebool", "-P", "httpd_can_network_connect", "on"],
+    )
+    return

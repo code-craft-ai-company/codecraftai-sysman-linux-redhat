@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     FeatureActionResult,
@@ -343,12 +344,12 @@ def test_add_forward_rule_writes_validates_and_reloads():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(
         tee_calls[0]["args"],
-        ["tee", "/etc/rsyslog.d/collector1.conf"],
+        atomic_write_command(path="/etc/rsyslog.d/collector1.conf"),
     )
     testbase.assert_true(
         'target="loghost.example.com"' in tee_calls[0]["stdin"],
@@ -393,7 +394,7 @@ def test_add_forward_rule_skipped_when_content_matches():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -421,7 +422,7 @@ def test_add_forward_rule_dry_run_short_circuits():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
 
@@ -540,7 +541,7 @@ def test_add_forward_rule_tls_missing_ca_returns_failed():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -821,7 +822,7 @@ def test_set_upload_config_upserts_directives():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
@@ -858,7 +859,7 @@ def test_set_upload_config_skipped_when_unchanged():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -971,7 +972,7 @@ def test_set_journald_directive_emits_restart_hint():
 
     tee_calls = [
         c for c in runner.calls
-        if len(c["args"]) >= 1 and c["args"][0] == "tee"
+        if is_atomic_write_command(command=c["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true(
@@ -1281,7 +1282,7 @@ def test_failed_tee_surfaces_exit_code_and_stderr():
     """
     runner = _MockRunner()
     path = "/etc/rsyslog.d/collector1.conf"
-    runner.results[("tee", path)] = RunResult(
+    runner.results[tuple(atomic_write_command(path=path))] = RunResult(
         exit_code=2, stdout="", stderr="permission denied", command=[],
     )
     service_manager = _MockServiceManager()
@@ -1302,4 +1303,59 @@ def test_failed_tee_surfaces_exit_code_and_stderr():
         c for c in service_manager.calls if c["op"] == "reload"
     ]
     testbase.assert_equal(len(reload_calls), 0)
+    return
+
+
+def test_probe_collector_refuses_non_numeric_port():
+    """
+        MYT-691: a port value carrying shell syntax is refused; no
+        command is dispatched.
+    """
+    runner = _MockRunner()
+    runner.default_result = RunResult(
+        exit_code=0, stdout="", stderr="", command=[],
+    )
+    manager = _build_manager(runner=runner)
+    health = manager.probe_collector(
+        host="loghost.example.com", port="514; touch /tmp/pwned",
+    )
+    testbase.assert_false(health.reachable)
+    probe_calls = [
+        c for c in runner.calls
+        if len(c["args"]) >= 1 and c["args"][0] == "timeout"
+    ]
+    testbase.assert_equal(len(probe_calls), 0)
+    return
+
+
+def test_probe_collector_refuses_out_of_range_port():
+    """
+        MYT-691: a port outside 1..65535 is refused.
+    """
+    runner = _MockRunner()
+    manager = _build_manager(runner=runner)
+    health = manager.probe_collector(host="loghost.example.com", port=70000)
+    testbase.assert_false(health.reachable)
+    probe_calls = [
+        c for c in runner.calls
+        if len(c["args"]) >= 1 and c["args"][0] == "timeout"
+    ]
+    testbase.assert_equal(len(probe_calls), 0)
+    return
+
+
+def test_probe_collector_refuses_host_with_trailing_newline():
+    """
+        MYT-691: the host check is a full match; a trailing newline is
+        not accepted.
+    """
+    runner = _MockRunner()
+    manager = _build_manager(runner=runner)
+    health = manager.probe_collector(host="loghost.example.com\n", port=514)
+    testbase.assert_false(health.reachable)
+    probe_calls = [
+        c for c in runner.calls
+        if len(c["args"]) >= 1 and c["args"][0] == "timeout"
+    ]
+    testbase.assert_equal(len(probe_calls), 0)
     return

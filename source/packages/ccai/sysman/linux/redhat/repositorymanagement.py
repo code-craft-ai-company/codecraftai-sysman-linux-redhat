@@ -13,6 +13,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -293,11 +295,18 @@ class RepositoryManager(BaseFeatureManager):
     def _read_file(self, *, path: str) -> str:
         """
             Read a file via ``cat``, returning empty string when missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _write_file(
         self,
@@ -307,9 +316,9 @@ class RepositoryManager(BaseFeatureManager):
         repo_id: str,
     ) -> RepoActionResult:
         """
-            Write content to ``path`` via ``tee`` honouring dry-run.
+            Write content to ``path`` via :func:`atomic_write_command` (temp file + ``mv``) honouring dry-run.
         """
-        command = ["tee", path]
+        command = atomic_write_command(path=path)
         if self._config.dry_run:
             dry = RepoActionResult(
                 status=RepoActionStatus.DRY_RUN,

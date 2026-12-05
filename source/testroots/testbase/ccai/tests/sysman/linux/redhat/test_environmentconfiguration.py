@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.environmentconfiguration import (
     EnvActionStatus,
     EnvironmentConfigurator,
@@ -62,7 +63,7 @@ def test_set_system_var_writes_new_file():
     ec = EnvironmentConfigurator(runner, EnvironmentConfiguratorConfig(elevated=True))
     result = ec.set_system_var("APP_ENV", "prod", "app.sh")
     testbase.assert_equal(result.status, EnvActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true('export APP_ENV="prod"' in tee_calls[0]["stdin"])
     testbase.assert_true(tee_calls[0]["stdin"].startswith("#!/usr/bin/env bash"))
@@ -96,7 +97,7 @@ def test_unset_system_var_removes_line():
     ec = EnvironmentConfigurator(runner, EnvironmentConfiguratorConfig())
     result = ec.unset_system_var("APP_ENV", "app.sh")
     testbase.assert_equal(result.status, EnvActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_false("APP_ENV" in tee_calls[0]["stdin"])
     testbase.assert_true("LOG=debug" in tee_calls[0]["stdin"])
@@ -130,7 +131,7 @@ def test_set_etc_env_var_appends_line():
     )
     ec = EnvironmentConfigurator(runner, EnvironmentConfiguratorConfig(elevated=True))
     ec.set_etc_env_var("APP_ENV", "prod")
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true('APP_ENV="prod"' in tee_calls[0]["stdin"])
     testbase.assert_true("LANG" in tee_calls[0]["stdin"])

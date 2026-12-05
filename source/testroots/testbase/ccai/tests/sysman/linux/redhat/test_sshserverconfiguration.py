@@ -5,6 +5,8 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
+from ccai.sysman.linux.redhat.featurebase import FileReadError
 from ccai.sysman.linux.redhat.runners.models import RunResult
 from ccai.sysman.linux.redhat.sshserverconfiguration import (
     SshServerConfig,
@@ -79,7 +81,7 @@ def test_set_directive_dropin_writes_new_file():
     cfg = SshServerConfigurator(runner, SshServerConfig(elevated=True))
     result = cfg.set_directive_dropin("10-hardening", "PermitRootLogin", "no")
     testbase.assert_equal(result.status, SshdActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("PermitRootLogin no" in tee_calls[0]["stdin"])
     return
@@ -142,4 +144,28 @@ def test_reload_config_runs_systemctl_reload_when_valid():
         c for c in runner.calls if c["args"][:3] == ["systemctl", "reload", "sshd"]
     ]
     testbase.assert_equal(len(reload_calls), 1)
+    return
+
+
+def test_set_directive_dropin_raises_when_dropin_is_unreadable():
+    """
+        MYT-106: a drop-in that exists but cannot be read (0600 vendor
+        file, "Permission denied") must not be replaced by a file that
+        holds only the new directive.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/ssh/sshd_config.d/50-redhat.conf")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/ssh/sshd_config.d/50-redhat.conf: Permission denied",
+        command=["cat"],
+    )
+    cfg = SshServerConfigurator(runner, SshServerConfig())
+    raised = False
+    try:
+        cfg.set_directive_dropin("50-redhat", "X11Forwarding", "no")
+    except FileReadError:
+        raised = True
+    testbase.assert_true(raised)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
     return
