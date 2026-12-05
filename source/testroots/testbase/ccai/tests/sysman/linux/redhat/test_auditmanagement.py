@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.auditmanagement import (
     AuditActionStatus,
     AuditManager,
@@ -97,7 +98,7 @@ def test_write_rules_file_writes_via_tee():
     mgr = AuditManager(runner, AuditManagerConfig(elevated=True))
     result = mgr.write_rules_file("custom", ["-w /etc/passwd -p wa -k pw"])
     testbase.assert_equal(result.status, AuditActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("-w /etc/passwd" in tee_calls[0]["stdin"])
     return
@@ -114,4 +115,60 @@ def test_search_returns_lines():
     mgr = AuditManager(runner, AuditManagerConfig(elevated=True))
     report = mgr.search(key="passwd_changes")
     testbase.assert_equal(report.lines, ["line1", "line2"])
+    return
+
+
+def test_delete_rule_maps_watch_rule_to_delete_flag():
+    """
+        MYT-466: a watch rule (``-w``) is deleted with ``-W``; sending
+        it unchanged would add the watch again.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["auditctl"],
+    ))
+    mgr = AuditManager(runner, AuditManagerConfig(elevated=True))
+    result = mgr.delete_rule("-w /etc/passwd -p wa -k passwd_changes")
+    testbase.assert_equal(result.status, AuditActionStatus.SUCCESS)
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["auditctl", "-W", "/etc/passwd", "-p", "wa", "-k", "passwd_changes"],
+    )
+    return
+
+
+def test_delete_rule_maps_append_and_prepend_rules_to_delete_flag():
+    """
+        MYT-466: ``-a`` and ``-A`` syscall rules are both deleted with
+        ``-d``.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["auditctl"],
+    ))
+    mgr = AuditManager(runner, AuditManagerConfig(elevated=True))
+    mgr.delete_rule("-a always,exit -S execve -k exec")
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["auditctl", "-d", "always,exit", "-S", "execve", "-k", "exec"],
+    )
+    mgr.delete_rule("-A always,exit -S execve -k exec")
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["auditctl", "-d", "always,exit", "-S", "execve", "-k", "exec"],
+    )
+    return
+
+
+def test_add_rule_keeps_quoted_value_as_one_argument():
+    """
+        MYT-466: a quoted field value is one argv token.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=0, stdout="", stderr="", command=["auditctl"],
+    ))
+    mgr = AuditManager(runner, AuditManagerConfig(elevated=True))
+    mgr.add_rule('-w /etc/passwd -p wa -k "passwd changes"')
+    testbase.assert_equal(
+        runner.calls[-1]["args"],
+        ["auditctl", "-w", "/etc/passwd", "-p", "wa", "-k", "passwd changes"],
+    )
     return

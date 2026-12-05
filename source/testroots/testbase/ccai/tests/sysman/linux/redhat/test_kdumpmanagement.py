@@ -5,6 +5,7 @@ from typing import Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.kdumpmanagement import (
     KdumpActionStatus,
     KdumpManager,
@@ -101,7 +102,7 @@ def test_set_config_directive_writes_tee():
     mgr = KdumpManager(runner, KdumpManagerConfig(elevated=True))
     result = mgr.set_config_directive("path", "/var/crash-alt")
     testbase.assert_equal(result.status, KdumpActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("/var/crash-alt" in tee_calls[0]["stdin"])
     return

@@ -123,6 +123,13 @@ configured trust anchors.
 4. WHEN the state is already the desired state THE SYSTEM SHALL skip the command and
    return a `CertTrustActionResult` with status `SKIPPED`.
 5. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any mutating command.
+6. WHEN the target is RHEL 7 or later (any host with an `/etc/os-release` whose
+   `VERSION_ID` major is not 6 or lower) THE SYSTEM SHALL NOT invoke `update-ca-trust
+   enable|disable|check`, which exist only on RHEL 6: enable and disable SHALL return
+   `FAILED` with `detail` `unsupported_on_rhel_7_or_later`, and the state query SHALL
+   return `TrustStoreState(enabled=True, raw_status="", supported=False)` (the
+   consolidated store is always in effect there).  Criteria 1-4 apply to RHEL 6
+   (no `/etc/os-release`).
 
 ---
 

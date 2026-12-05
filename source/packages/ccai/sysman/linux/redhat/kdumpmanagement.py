@@ -14,6 +14,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -195,7 +197,7 @@ class KdumpManager(BaseFeatureManager):
                 status=KdumpActionStatus.SKIPPED, detail=directive,
             )
         return self._dispatch(
-            command=["tee", self._config.config_path],
+            command=atomic_write_command(path=self._config.config_path),
             detail=directive,
             stdin=new_content,
             operation="set_config_directive",
@@ -204,11 +206,18 @@ class KdumpManager(BaseFeatureManager):
     def _read(self, *, path: str) -> str:
         """
             Read kdump.conf via ``cat``, returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
 
 def _apply_directive(

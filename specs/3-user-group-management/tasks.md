@@ -72,8 +72,9 @@ sharing a single `UserGroupManagerConfig`.
 
 - [x] 22. Implement `add_ssh_key(username, public_key)` — reads
   `~/.ssh/authorized_keys` via `cat`, SKIPPED when key already
-  present; appends via `tee`; creates `~/.ssh/` with 0700 and the
-  keys file with 0600 when missing
+  present; rewrites the file atomically AS THE USER (`sudo -n -u
+  <user> --`); creates `~/.ssh/` with 0700 and the keys file with 0600
+  when missing
 
 - [x] 23. Implement `remove_ssh_key(username, public_key)` —
   strips matching line from `authorized_keys`; SKIPPED when absent

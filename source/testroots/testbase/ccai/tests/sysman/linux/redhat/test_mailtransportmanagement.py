@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     FeatureActionResult,
@@ -571,7 +572,7 @@ def test_write_map_writes_via_tee_and_compiles():
     )
     result = mgr.write_map(name="transport", content="foo bar\n")
     testbase.assert_equal(result.status, MailActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(tee_calls[0]["stdin"], "foo bar\n")
     postmap_calls = [
@@ -606,7 +607,7 @@ def test_write_map_skipped_when_content_matches_and_db_fresh():
     )
     result = mgr.write_map(name="transport", content="foo bar\n")
     testbase.assert_equal(result.status, MailActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     postmap_calls = [
         c for c in runner.calls if c["args"][0] == "postmap"
@@ -635,7 +636,7 @@ def test_write_map_compiles_when_content_matches_but_db_missing():
     )
     result = mgr.write_map(name="transport", content="foo bar\n")
     testbase.assert_equal(result.status, MailActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     postmap_calls = [
         c for c in runner.calls if c["args"][0] == "postmap"
@@ -657,7 +658,7 @@ def test_write_map_dry_run_does_not_dispatch():
     )
     result = mgr.write_map(name="transport", content="foo bar\n")
     testbase.assert_equal(result.status, MailActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     postmap_calls = [
         c for c in runner.calls if c["args"][0] == "postmap"
@@ -771,7 +772,7 @@ def test_set_alias_writes_via_tee_and_chains_newaliases():
     )
     result = mgr.set_alias(name="root", targets=["alice", "bob"])
     testbase.assert_equal(result.status, MailActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("root: alice, bob" in tee_calls[0]["stdin"])
     newalias_calls = [
@@ -796,7 +797,7 @@ def test_set_alias_skipped_when_unchanged():
     )
     result = mgr.set_alias(name="root", targets=["alice", "bob"])
     testbase.assert_equal(result.status, MailActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -815,7 +816,7 @@ def test_set_alias_dry_run_does_not_dispatch():
     )
     result = mgr.set_alias(name="root", targets=["alice"])
     testbase.assert_equal(result.status, MailActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     newalias_calls = [
         c for c in runner.calls if c["args"][0] == "newaliases"
@@ -861,7 +862,7 @@ def test_remove_alias_skipped_when_absent():
     )
     result = mgr.remove_alias(name="root")
     testbase.assert_equal(result.status, MailActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -873,7 +874,7 @@ def test_set_alias_failure_when_newaliases_fails():
     """
     runner = _MockRunner()
     runner.results[("cat", "/etc/aliases")] = _ok(stdout="")
-    runner.results[("tee", "/etc/aliases")] = _ok()
+    runner.results[tuple(atomic_write_command(path="/etc/aliases"))] = _ok()
     runner.results[("newaliases",)] = _fail(stderr="cannot rebuild")
     mgr = MailTransportManager(
         runner=runner,

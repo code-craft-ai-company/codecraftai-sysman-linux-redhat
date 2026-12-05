@@ -4,6 +4,8 @@
 # audits, sshd hardening checks, and world-writable/SUID file discovery
 # through the ICommandRunner abstraction.
 
+import logging
+
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
@@ -11,7 +13,57 @@ from typing import Optional
 from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
+from ccai.sysman.linux.redhat.runners.models import RunResult
+
+
+LOGGER = logging.getLogger(__name__)
+
+# Suffixes of the working files apply_ssh_hardening() keeps next to
+# sshd_config: the candidate that is validated before it replaces the
+# live file, and the copy of the previous configuration.
+_SSH_CANDIDATE_SUFFIX = ".ccai-new"
+_SSH_BACKUP_SUFFIX = ".ccai-bak"
+
+
+class ComplianceScanError(RuntimeError):
+    """
+        Raised when a filesystem scan could not be carried out (the
+        command timed out or could not be dispatched), so that an
+        incomplete scan is never reported as a clean system.
+    """
+
+    def __init__(
+        self,
+        *,
+        command: list[str],
+        exit_code: int,
+        stderr: str,
+        timed_out: bool,
+    ) -> None:
+        """
+            :param command: The scan argv.
+            :param exit_code: Exit code reported by the runner.
+            :param stderr: Captured stderr.
+            :param timed_out: True when the scan timed out.
+        """
+        self.command: list[str] = list(command)
+        self.exit_code: int = exit_code
+        self.stderr: str = stderr
+        self.timed_out: bool = timed_out
+
+        err_msg_lines = [
+            "Scan '{}' did not complete (exit_code={}, timed_out={}).".format(
+                " ".join(command), exit_code, timed_out,
+            )
+        ]
+        if len(stderr.strip()) > 0:
+            err_msg_lines.append("    STDERR: {}".format(stderr.strip()))
+        err_msg = "\n".join(err_msg_lines)
+        super().__init__(err_msg)
+        return
 
 
 class SELinuxMode(Enum):
@@ -372,35 +424,126 @@ class SecurityComplianceManager(BaseFeatureManager):
     ) -> ComplianceActionResult:
         """
             Patch sshd_config with ``settings`` and restart sshd.
+
+            The current file is read with the elevation of the write
+            (sshd_config is root-only on RHEL).  The new content is
+            written to a candidate file next to sshd_config and checked
+            with ``sshd -t -f <candidate>``; only a candidate that
+            validates replaces the live file (after a backup copy is
+            taken), and only then is sshd restarted.  A candidate that
+            does not validate is removed and the live configuration is
+            left untouched.
+
+            :param settings: Global sshd keywords and their values.
+
+            :returns: The :class:`ComplianceActionResult`.
+
+            :raises FileReadError: When sshd_config cannot be read for a
+                                   reason other than being absent.
         """
-        current = self._read(self._config.ssh_config_path)
+        config_path = self._config.ssh_config_path
+        existing = read_file_checked(
+            runner=self._runner,
+            path=config_path,
+            elevated=self._config.elevated,
+        )
+        current = existing if existing is not None else ""
         new_content = _apply_ssh_settings(content=current, settings=settings)
         if new_content == current:
             return ComplianceActionResult(success=True, detail="no changes needed")
         if self._config.dry_run:
             return ComplianceActionResult(
-                success=True, detail=self._config.ssh_config_path, dry_run=True,
+                success=True, detail=config_path, dry_run=True,
             )
+
+        candidate_path = config_path + _SSH_CANDIDATE_SUFFIX
+        backup_path = config_path + _SSH_BACKUP_SUFFIX
+
+        if existing is not None:
+            # Seed the candidate from the live file so that it carries
+            # the same mode, owner and SELinux context.
+            seed_result = self._runner.run(
+                ["cp", "-p", config_path, candidate_path],
+                elevated=self._config.elevated,
+            )
+            if seed_result.exit_code != 0:
+                return ComplianceActionResult(
+                    success=False, error=seed_result.stderr,
+                )
+
         write_result = self._runner.run(
-            ["tee", self._config.ssh_config_path],
+            atomic_write_command(path=candidate_path),
             elevated=self._config.elevated,
             stdin=new_content,
         )
         if write_result.exit_code != 0:
+            self._discard_ssh_candidate(candidate_path=candidate_path)
             return ComplianceActionResult(
                 success=False, error=write_result.stderr,
             )
+
+        validate_result = self._runner.run(
+            ["sshd", "-t", "-f", candidate_path],
+            elevated=self._config.elevated,
+        )
+        if validate_result.exit_code != 0:
+            self._discard_ssh_candidate(candidate_path=candidate_path)
+            return ComplianceActionResult(
+                success=False,
+                detail="sshd -t rejected the new configuration; sshd_config unchanged",
+                error=validate_result.stderr,
+            )
+
+        if existing is not None:
+            backup_result = self._runner.run(
+                ["cp", "-p", config_path, backup_path],
+                elevated=self._config.elevated,
+            )
+            if backup_result.exit_code != 0:
+                self._discard_ssh_candidate(candidate_path=candidate_path)
+                return ComplianceActionResult(
+                    success=False, error=backup_result.stderr,
+                )
+
+        move_result = self._runner.run(
+            ["mv", "-f", candidate_path, config_path],
+            elevated=self._config.elevated,
+        )
+        if move_result.exit_code != 0:
+            self._discard_ssh_candidate(candidate_path=candidate_path)
+            return ComplianceActionResult(
+                success=False, error=move_result.stderr,
+            )
+
         restart_result = self._runner.run(
             ["systemctl", "restart", "sshd"],
             elevated=self._config.elevated,
         )
         if restart_result.exit_code != 0:
             return ComplianceActionResult(
-                success=False, error=restart_result.stderr,
+                success=False,
+                detail="restart failed; previous configuration kept at {}".format(
+                    backup_path,
+                ),
+                error=restart_result.stderr,
             )
         return ComplianceActionResult(
-            success=True, detail=self._config.ssh_config_path,
+            success=True, detail=config_path,
         )
+
+    def _discard_ssh_candidate(self, *, candidate_path: str) -> RunResult:
+        """
+            Remove the sshd_config candidate file after a failed step.
+
+            :param candidate_path: Path of the candidate file.
+
+            :returns: The :class:`RunResult` of the ``rm``.
+        """
+        rtnval = self._runner.run(
+            ["rm", "-f", candidate_path],
+            elevated=self._config.elevated,
+        )
+        return rtnval
 
     def find_world_writable_files(
         self,
@@ -415,9 +558,7 @@ class SecurityComplianceManager(BaseFeatureManager):
             "-xdev", "-type", "f", "-perm", "-0002",
         ]
         run_result = self._runner.run(command, elevated=self._config.elevated)
-        if run_result.exit_code != 0:
-            return []
-        return _split_lines(stdout=run_result.stdout)
+        return _scan_results(command=command, run_result=run_result)
 
     def find_suid_sgid_files(
         self,
@@ -433,15 +574,18 @@ class SecurityComplianceManager(BaseFeatureManager):
             "(", "-perm", "-4000", "-o", "-perm", "-2000", ")",
         ]
         run_result = self._runner.run(command, elevated=self._config.elevated)
-        if run_result.exit_code != 0:
-            return []
-        return _split_lines(stdout=run_result.stdout)
+        return _scan_results(command=command, run_result=run_result)
 
     def _read(self, path: str) -> str:
         """
-            Read a file via ``cat``, returning empty on missing.
+            Read a file via ``cat`` for an audit, returning empty when
+            it is missing or unreadable (the audit then reports every
+            setting as not observed).  The read uses the configured
+            elevation: sshd_config is root-only on RHEL.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
+        run_result = self._runner.run(
+            ["cat", path], elevated=self._config.elevated,
+        )
         if run_result.exit_code != 0:
             return ""
         return run_result.stdout
@@ -746,11 +890,20 @@ def _apply_ssh_settings(
     settings: dict[str, str],
 ) -> str:
     """
-        Return sshd_config content with ``settings`` applied (replacing or appending).
+        Return sshd_config content with ``settings`` applied as global
+        keywords (replacing or adding).
+
+        Every global occurrence of a keyword is replaced, so a file
+        that repeats one is handled.  Lines inside a ``Match`` block
+        are conditional overrides and are left alone.  A keyword that
+        is not present is added before the first ``Match`` line (text
+        after a ``Match`` line belongs to that block), or at the end of
+        the file when there is no ``Match`` block.
     """
     lower_targets = {k.lower(): k for k in settings.keys()}
     remaining = dict(settings)
     updated: list[str] = []
+    first_match_index: Optional[int] = None
     for raw in content.splitlines():
         line = raw.rstrip()
         stripped = line.strip()
@@ -758,22 +911,70 @@ def _apply_ssh_settings(
             updated.append(line)
             continue
         tokens = stripped.split(None, 1)
+        key_lower = tokens[0].lower()
+        if first_match_index is None and key_lower == "match":
+            first_match_index = len(updated)
+        if first_match_index is not None:
+            updated.append(line)
+            continue
         if len(tokens) < 2:
             updated.append(line)
             continue
-        key_lower = tokens[0].lower()
         if key_lower in lower_targets:
             canonical = lower_targets[key_lower]
-            updated.append("{} {}".format(canonical, remaining[canonical]))
+            updated.append("{} {}".format(canonical, settings[canonical]))
             remaining.pop(canonical, None)
         else:
             updated.append(line)
+    added: list[str] = []
     for key, value in remaining.items():
-        updated.append("{} {}".format(key, value))
+        added.append("{} {}".format(key, value))
+    if first_match_index is None:
+        updated.extend(added)
+    else:
+        updated[first_match_index:first_match_index] = added
     body = "\n".join(updated)
     if not body.endswith("\n"):
         body = body + "\n"
     return body
+
+
+def _scan_results(*, command: list[str], run_result: RunResult) -> list[str]:
+    """
+        Turn the outcome of a ``find`` scan into its list of matches.
+
+        ``find`` exits non-zero when it met any error during the walk
+        (an unreadable directory, a file that vanished) while still
+        printing every match it found, so the matches are returned
+        whatever the exit code and the error text is logged as a
+        warning.  A scan that timed out or could not be dispatched at
+        all is not a result and raises.
+
+        :param command: The scan argv (for the error / log text).
+        :param run_result: The runner's result for the scan.
+
+        :returns: The non-empty stdout lines.
+
+        :raises ComplianceScanError: When the scan timed out or the
+                                     runner reported a negative exit
+                                     code.
+    """
+    if run_result.timed_out or run_result.exit_code < 0:
+        raise ComplianceScanError(
+            command=command,
+            exit_code=run_result.exit_code,
+            stderr=run_result.stderr,
+            timed_out=run_result.timed_out,
+        )
+    if run_result.exit_code != 0:
+        LOGGER.warning(
+            "Scan '%s' exited %d; its results may be incomplete: %s",
+            " ".join(command),
+            run_result.exit_code,
+            run_result.stderr.strip(),
+        )
+    rtnval = _split_lines(stdout=run_result.stdout)
+    return rtnval
 
 
 def _split_lines(*, stdout: str) -> list[str]:

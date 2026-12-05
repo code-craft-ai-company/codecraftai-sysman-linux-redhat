@@ -114,7 +114,7 @@ class QuotaTarget(Enum):
 
 @dataclass
 class QuotaLimits:
-    block_soft: int                     # blocks of 1K (ext*) or bytes (XFS)
+    block_soft: int                     # 1-KiB blocks on every filesystem (XFS: sent as '<n>k')
     block_hard: int
     inode_soft: int
     inode_hard: int
@@ -205,7 +205,7 @@ class QuotaUnsupportedOperationError(SemanticError):
    XFS:
    ```
    ["xfs_quota", "-x", "-c",
-    f"limit -u bsoft={...} bhard={...} isoft={...} ihard={...} {username}",
+    f"limit -u bsoft={...}k bhard={...}k isoft={...} ihard={...} {username}",
     mount]
    ```
 

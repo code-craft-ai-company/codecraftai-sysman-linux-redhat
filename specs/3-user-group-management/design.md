@@ -363,10 +363,10 @@ class ICommandRunner(Protocol):
 |---|---|
 | Read home directory | `getent passwd <username>` (parse field 6) |
 | Check `.ssh` dir exists | `stat <homedir>/.ssh` |
-| Create `.ssh` dir | `mkdir -p <homedir>/.ssh` then `chmod 0700` then `chown` |
+| Create `.ssh` dir | `sudo -n -u <user> -- mkdir -p <homedir>/.ssh` then `chmod 0700` (as the user) |
 | Read `authorized_keys` | `cat <homedir>/.ssh/authorized_keys` |
-| Write `authorized_keys` | `tee <homedir>/.ssh/authorized_keys` with content on stdin |
-| Set `authorized_keys` mode | `chmod 0600 <homedir>/.ssh/authorized_keys` |
+| Write `authorized_keys` | atomic write (temp file + `mv`) of `<homedir>/.ssh/authorized_keys` as the user, content on stdin |
+| Set `authorized_keys` mode | `sudo -n -u <user> -- chmod 0600 <homedir>/.ssh/authorized_keys` |
 
 ### Group Operations
 
@@ -403,15 +403,19 @@ Matching is done on the full key string (type + base64 + optional comment).
 The modified line list is serialised back to a string and written via `tee` with
 `stdin`.  This avoids any shell escaping of key content.
 
-Directory and file creation for missing `.ssh` paths follows this sequence:
+Directory and file creation for missing `.ssh` paths follows this sequence.  Every step
+runs AS THE ACCOUNT OWNER (`sudo -n -u <username> -- ...`, on top of the configured
+elevation), so a symbolic or hard link the owner planted in the home directory can
+only reach files the owner may write anyway; the files are created by the owner and
+need no `chown` (MYT-023).  A root-owned `.ssh` / `authorized_keys` cannot be written
+by the owner and yields `FAILED`.
 
 ```
-1. mkdir -p <homedir>/.ssh             (elevated)
-2. chmod 0700 <homedir>/.ssh           (elevated)
-3. chown <username>:<username> .ssh    (elevated)
-4. tee <homedir>/.ssh/authorized_keys  (elevated, stdin=full key file content)
-5. chmod 0600 authorized_keys          (elevated)
-6. chown <username>:<username> authorized_keys  (elevated)
+1. sudo -n -u <user> -- mkdir -p <homedir>/.ssh
+2. sudo -n -u <user> -- chmod 0700 <homedir>/.ssh
+3. sudo -n -u <user> -- <atomic write> <homedir>/.ssh/authorized_keys  (stdin=full key file content;
+   temp file in .ssh + mv)
+4. sudo -n -u <user> -- chmod 0600 <homedir>/.ssh/authorized_keys
 ```
 
 ---

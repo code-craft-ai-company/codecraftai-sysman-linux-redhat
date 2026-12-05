@@ -5,9 +5,7 @@
 # direct filesystem access is performed inside this module; every operation
 # is dispatched as a command to the runner.
 
-import configparser
 import difflib
-import io
 import os
 
 from dataclasses import dataclass
@@ -19,6 +17,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.models import RunResult
 
@@ -156,9 +156,21 @@ class ConfigurationManager(BaseFeatureManager):
     ) -> ConfigActionResult:
         """
             Write ``content`` to ``path``.  Skipped when the existing content
-            matches.  Mode/ownership updates are applied after the write.
+            matches.
+
+            When ``mode`` / ``owner`` / ``group`` are requested they are
+            applied BEFORE the content is written (a file that does not
+            exist yet is first created empty with ``mode``), so the
+            content is never readable through looser permissions, and a
+            ``chmod`` / ``chown`` that fails yields ``FAILED``.
+
+            :raises FileReadError: When ``path`` cannot be read for a
+                                   reason other than being absent.
         """
-        current_content = self._read_file(path=path)
+        existing_content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        current_content = existing_content if existing_content is not None else ""
         diff_text = _unified_diff(
             current=current_content, desired=content, path=path,
         )
@@ -177,11 +189,42 @@ class ConfigurationManager(BaseFeatureManager):
                 status=ConfigActionStatus.DRY_RUN,
                 path=path,
                 diff=diff_text,
-                command=["tee", path],
+                command=atomic_write_command(path=path),
             )
             return dry
 
-        command = ["tee", path]
+        metadata_requested = (
+            mode is not None or owner is not None or group is not None
+        )
+        metadata_applied = False
+        if metadata_requested:
+            if existing_content is None and mode is not None:
+                # Create the file empty with its final mode, so the
+                # content never exists under the default umask.
+                create_result = self._runner.run(
+                    ["install", "-m", mode, "/dev/null", path],
+                    elevated=self._config.elevated,
+                )
+                if create_result.exit_code != 0:
+                    failed_create = _result_from_run(
+                        path=path, run_result=create_result,
+                        status=ConfigActionStatus.FAILED,
+                    )
+                    return failed_create
+            if existing_content is not None or mode is not None:
+                # The file exists at this point: restrict it first.
+                metadata_failure = self._apply_mode_and_owner(
+                    path=path, mode=mode, owner=owner, group=group,
+                )
+                if metadata_failure is not None:
+                    failed_metadata = _result_from_run(
+                        path=path, run_result=metadata_failure,
+                        status=ConfigActionStatus.FAILED,
+                    )
+                    return failed_metadata
+                metadata_applied = True
+
+        command = atomic_write_command(path=path)
         run_result = self._runner.run(
             command,
             elevated=self._config.elevated,
@@ -194,9 +237,18 @@ class ConfigurationManager(BaseFeatureManager):
             )
             return failed
 
-        self._apply_mode_and_owner(
-            path=path, mode=mode, owner=owner, group=group,
-        )
+        if metadata_requested and not metadata_applied:
+            # Ownership only, on a file this write created.
+            metadata_failure = self._apply_mode_and_owner(
+                path=path, mode=mode, owner=owner, group=group,
+            )
+            if metadata_failure is not None:
+                failed_metadata = _result_from_run(
+                    path=path, run_result=metadata_failure,
+                    status=ConfigActionStatus.FAILED,
+                )
+                return failed_metadata
+
         success = _result_from_run(
             path=path, run_result=run_result,
             status=ConfigActionStatus.SUCCESS,
@@ -400,11 +452,18 @@ class ConfigurationManager(BaseFeatureManager):
     def _read_file(self, *, path: str) -> str:
         """
             Read ``path`` via ``cat`` or return an empty string when missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=self._config.elevated)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _apply_mode_and_owner(
         self,
@@ -413,22 +472,30 @@ class ConfigurationManager(BaseFeatureManager):
         mode: Optional[str],
         owner: Optional[str],
         group: Optional[str],
-    ) -> None:
+    ) -> Optional[RunResult]:
         """
-            Apply optional chmod and chown after a successful write.
+            Apply the optional chmod and chown.
+
+            :returns: ``None`` when every requested change succeeded;
+                      otherwise the :class:`RunResult` of the first
+                      command that failed.
         """
         if mode is not None:
-            self._runner.run(
+            chmod_result = self._runner.run(
                 ["chmod", mode, path],
                 elevated=self._config.elevated,
             )
+            if chmod_result.exit_code != 0:
+                return chmod_result
         if owner is not None or group is not None:
             spec = _ownership_spec(user=owner, group=group)
-            self._runner.run(
+            chown_result = self._runner.run(
                 ["chown", spec, path],
                 elevated=self._config.elevated,
             )
-        return
+            if chown_result.exit_code != 0:
+                return chown_result
+        return None
 
     def _ensure_metadata(
         self,
@@ -448,9 +515,15 @@ class ConfigurationManager(BaseFeatureManager):
                 path=path,
             )
             return dry
-        self._apply_mode_and_owner(
+        metadata_failure = self._apply_mode_and_owner(
             path=path, mode=mode, owner=owner, group=group,
         )
+        if metadata_failure is not None:
+            failed_metadata = _result_from_run(
+                path=path, run_result=metadata_failure,
+                status=ConfigActionStatus.FAILED,
+            )
+            return failed_metadata
         result = ConfigActionResult(
             status=fall_through_status,
             path=path,
@@ -535,6 +608,105 @@ def _strip_backup_suffix(*, backup_path: str) -> str:
     return original
 
 
+# Line prefixes that mark an INI comment, and the key/value delimiters
+# (the same pair the standard library's configparser accepts).
+_INI_COMMENT_PREFIXES = ("#", ";")
+_INI_DELIMITERS = ("=", ":")
+
+
+def _ini_section_of(*, line: str) -> Optional[str]:
+    """
+        Return the section name when ``line`` is a ``[section]`` header,
+        otherwise None.  The name is taken verbatim (case-sensitive).
+    """
+    stripped = line.strip()
+    if stripped.startswith("[") and stripped.endswith("]"):
+        rtnval: Optional[str] = stripped[1:-1]
+        return rtnval
+    return None
+
+
+def _ini_split_option(*, line: str) -> Optional[tuple[str, str]]:
+    """
+        Split a ``key=value`` (or ``key: value``) line into its key and
+        value, both stripped.  Returns None for a blank line, a comment
+        or a line without a delimiter.  The key keeps its case.
+    """
+    stripped = line.strip()
+    if len(stripped) == 0:
+        return None
+    if stripped.startswith(_INI_COMMENT_PREFIXES):
+        return None
+    cut: Optional[int] = None
+    for delimiter in _INI_DELIMITERS:
+        position = stripped.find(delimiter)
+        if position > 0 and (cut is None or position < cut):
+            cut = position
+    if cut is None:
+        return None
+    key_text = stripped[:cut].strip()
+    value_text = stripped[cut + 1:].strip()
+    rtnval = (key_text, value_text)
+    return rtnval
+
+
+def _ini_indent(*, line: str) -> int:
+    """
+        Return the number of leading whitespace characters of ``line``.
+    """
+    rtnval = len(line) - len(line.lstrip())
+    return rtnval
+
+
+def _ini_line_ending(*, line: str) -> str:
+    """
+        Return the line terminator ``line`` carries (possibly empty).
+    """
+    if line.endswith("\r\n"):
+        return "\r\n"
+    if line.endswith("\n"):
+        return "\n"
+    return ""
+
+
+def _ini_scan(*, lines: list[str]) -> list[tuple]:
+    """
+        Locate every option in ``lines`` (which keep their line endings).
+
+        :returns: A list of ``(section, key, value, start, end)`` tuples
+                  in file order.  ``section`` is None for options that
+                  precede the first header.  ``lines[start:end]`` is the
+                  option line plus any continuation lines (non-blank
+                  lines indented deeper than the option line).
+    """
+    options: list[tuple] = []
+    section: Optional[str] = None
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        header = _ini_section_of(line=line)
+        if header is not None:
+            section = header
+            index += 1
+            continue
+        option = _ini_split_option(line=line)
+        if option is None:
+            index += 1
+            continue
+        option_indent = _ini_indent(line=line)
+        end = index + 1
+        while end < len(lines):
+            follower = lines[end]
+            if len(follower.strip()) == 0:
+                break
+            if _ini_indent(line=follower) <= option_indent:
+                break
+            end += 1
+        options.append((section, option[0], option[1], index, end))
+        index = end
+    return options
+
+
 def _apply_ini_key(
     *,
     content: str,
@@ -544,15 +716,66 @@ def _apply_ini_key(
 ) -> str:
     """
         Return the INI content with ``section``/``key`` set to ``value``.
+
+        The file is edited line by line: comments, blank lines, key
+        order and the case of every key are preserved, values may hold
+        any character (``%`` included) and repeated keys are tolerated.
+        Section and key names are matched exactly (case-sensitive), as
+        consumers such as systemd require.  When the key occurs more
+        than once in the section the last occurrence is the one set.
+        ``content`` is returned unchanged when the key already holds
+        ``value``.
     """
-    parser = configparser.ConfigParser()
-    parser.read_string(content)
-    if not parser.has_section(section):
-        parser.add_section(section)
-    parser.set(section, key, value)
-    buf = io.StringIO()
-    parser.write(buf, space_around_delimiters=False)
-    new_content = buf.getvalue()
+    lines = content.splitlines(keepends=True)
+    options = _ini_scan(lines=lines)
+
+    matches = [
+        option for option in options
+        if option[0] == section and option[1] == key
+    ]
+    if len(matches) > 0:
+        _, _, current_value, start, end = matches[-1]
+        if current_value == value and end - start == 1:
+            return content
+        first_line = lines[start]
+        indent_text = first_line[:_ini_indent(line=first_line)]
+        ending = _ini_line_ending(line=lines[end - 1])
+        lines[start:end] = [
+            "{}{}={}{}".format(indent_text, key, value, ending)
+        ]
+        new_content = "".join(lines)
+        return new_content
+
+    header_index: Optional[int] = None
+    for index, line in enumerate(lines):
+        if _ini_section_of(line=line) == section:
+            header_index = index
+            break
+
+    if header_index is None:
+        new_content = content
+        if len(new_content) > 0 and not new_content.endswith("\n"):
+            new_content = new_content + "\n"
+        if len(new_content) > 0 and not new_content.endswith("\n\n"):
+            new_content = new_content + "\n"
+        new_content = new_content + "[{}]\n{}={}\n".format(section, key, value)
+        return new_content
+
+    # Insert after the last non-blank line of the section body.
+    insert_at = header_index + 1
+    index = header_index + 1
+    while index < len(lines):
+        line = lines[index]
+        if _ini_section_of(line=line) is not None:
+            break
+        if len(line.strip()) > 0:
+            insert_at = index + 1
+        index += 1
+    previous_line = lines[insert_at - 1]
+    if len(_ini_line_ending(line=previous_line)) == 0:
+        lines[insert_at - 1] = previous_line + "\n"
+    lines.insert(insert_at, "{}={}\n".format(key, value))
+    new_content = "".join(lines)
     return new_content
 
 
@@ -563,18 +786,23 @@ def _remove_ini_key(
     key: str,
 ) -> str:
     """
-        Return the INI content with ``section``/``key`` removed.
+        Return the INI content with ``section``/``key`` removed.  Every
+        occurrence of the key in the section is removed; all other
+        lines are preserved as they are.  ``content`` is returned
+        unchanged when the key is not present.
     """
-    parser = configparser.ConfigParser()
-    parser.read_string(content)
-    if not parser.has_section(section):
+    lines = content.splitlines(keepends=True)
+    options = _ini_scan(lines=lines)
+
+    matches = [
+        option for option in options
+        if option[0] == section and option[1] == key
+    ]
+    if len(matches) == 0:
         return content
-    if not parser.has_option(section, key):
-        return content
-    parser.remove_option(section, key)
-    buf = io.StringIO()
-    parser.write(buf, space_around_delimiters=False)
-    new_content = buf.getvalue()
+    for _, _, _, start, end in reversed(matches):
+        del lines[start:end]
+    new_content = "".join(lines)
     return new_content
 
 

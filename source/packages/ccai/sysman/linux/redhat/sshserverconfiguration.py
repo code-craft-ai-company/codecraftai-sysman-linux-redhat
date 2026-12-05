@@ -11,6 +11,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -211,11 +213,18 @@ class SshServerConfigurator(BaseFeatureManager):
     def _read(self, *, path: str) -> str:
         """
             Read a drop-in file via ``cat``, returning empty when missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _write(
         self,
@@ -225,9 +234,9 @@ class SshServerConfigurator(BaseFeatureManager):
         detail: str,
     ) -> SshdActionResult:
         """
-            Write content via ``tee`` honouring dry-run.
+            Write content via :func:`atomic_write_command` (temp file + ``mv``) honouring dry-run.
         """
-        command = ["tee", path]
+        command = atomic_write_command(path=path)
         if self._config.dry_run:
             return SshdActionResult(
                 status=SshdActionStatus.DRY_RUN, detail=detail, command=command,

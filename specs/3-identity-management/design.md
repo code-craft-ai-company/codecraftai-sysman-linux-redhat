@@ -206,10 +206,13 @@ class KrbTicket:
 2. If `dry_run=True` → return `DRY_RUN`.
 3. Build args:
    `["realm", "join", domain, "-U", credential.username]` (or
-   `["realm", "join", domain, "--one-time-password", ...]` when an
-   OTP is supplied — OTP SHALL still ride on `stdin`, not argv).
-4. Password / OTP is supplied via `stdin=credential.password` or
-   `stdin=one_time_password`.  Argv NEVER contains the password.
+   `["realm", "join", domain, "--one-time-password=<otp>", ...]` when
+   an OTP is supplied — realm(8) reads the OTP only as the value of
+   that option, so it is on argv and visible in the target's process
+   list while `realm join` runs; every recorded copy of the argv
+   (results, dry-run, command log) is redacted).
+4. The password is supplied via `stdin=credential.password`; argv
+   NEVER contains the password.  With an OTP nothing is sent on stdin.
 5. Dispatch with `elevated=True`.
 6. Map `RunResult` to `IdentityActionResult`.
 

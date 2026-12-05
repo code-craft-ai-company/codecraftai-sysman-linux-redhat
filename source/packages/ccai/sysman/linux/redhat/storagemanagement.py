@@ -5,6 +5,7 @@
 # module focuses on the most common partition/filesystem/LVM operations.
 
 import json
+import os
 
 from dataclasses import dataclass
 from typing import Optional
@@ -15,9 +16,58 @@ from ccai.sysman.linux.redhat.featurebase import (
     FeatureActionResult,
     FeatureConfig,
 )
+from ccai.sysman.linux.redhat.runners.models import RunResult
 
 
 StorageActionStatus = ActionStatus
+
+
+class StorageQueryError(Exception):
+    """
+        Raised when an LVM report command (``pvs`` / ``vgs`` / ``lvs``)
+        fails, so a failed query is never mistaken for "nothing exists".
+
+        :param command: The command that was executed.
+        :param exit_code: The exit code returned by the runner.
+        :param stderr: Standard error captured from the runner.
+    """
+
+    def __init__(
+        self,
+        *,
+        command: list[str],
+        exit_code: int,
+        stderr: str,
+    ) -> None:
+        self.command = command
+        self.exit_code = exit_code
+        self.stderr = stderr
+
+        err_msg_lines = [
+            "Storage query command failed."
+        ]
+        err_msg_lines.append("    COMMAND: {}".format(" ".join(command)))
+        err_msg_lines.append("    EXIT_CODE: {}".format(exit_code))
+        err_msg_lines.append("    STDERR: {}".format(stderr))
+        err_msg = os.linesep.join(err_msg_lines)
+        super().__init__(err_msg)
+        return
+
+
+# mkfs flags differ per filesystem type: the "force" flag (None when
+# the tool has none) and the "label" flag.  A type that is not listed
+# keeps the ext-style flags.
+_MKFS_DEFAULT_FLAGS = ("-F", "-L")
+_MKFS_FLAGS = {
+    "ext2": ("-F", "-L"),
+    "ext3": ("-F", "-L"),
+    "ext4": ("-F", "-L"),
+    "xfs": ("-f", "-L"),
+    "btrfs": ("-f", "-L"),
+    "vfat": (None, "-n"),
+    "fat": (None, "-n"),
+    "msdos": (None, "-n"),
+}
 
 
 @dataclass
@@ -142,12 +192,19 @@ class StorageManager(BaseFeatureManager):
     ) -> StorageActionResult:
         """
             Create a filesystem on ``device`` using ``mkfs.<fs_type>``.
+
+            The force and label flags are chosen per filesystem type
+            (``-F`` / ``-L`` for ext2/3/4, ``-f`` / ``-L`` for xfs and
+            btrfs, ``-n`` label and no force flag for vfat).
         """
+        force_flag, label_flag = _MKFS_FLAGS.get(
+            fs_type.lower(), _MKFS_DEFAULT_FLAGS,
+        )
         command = ["mkfs.{}".format(fs_type)]
-        if force:
-            command.append("-F")
+        if force and force_flag is not None:
+            command.append(force_flag)
         if label is not None:
-            command.extend(["-L", label])
+            command.extend([label_flag, label])
         command.append(device)
         return self._dispatch(command=command, detail=device)
 
@@ -222,12 +279,10 @@ class StorageManager(BaseFeatureManager):
     def list_pvs(self) -> list[PhysicalVolume]:
         """
             Enumerate PVs via ``pvs --reportformat json``.
+
+            :raises StorageQueryError: When ``pvs`` fails.
         """
-        run_result = self._runner.run(
-            ["pvs", "--units", "b", "--reportformat", "json"], elevated=False,
-        )
-        if run_result.exit_code != 0:
-            return []
+        run_result = self._run_lvm_report(tool="pvs")
         pvs: list[PhysicalVolume] = []
         try:
             data = json.loads(run_result.stdout)
@@ -247,12 +302,10 @@ class StorageManager(BaseFeatureManager):
     def list_vgs(self) -> list[VolumeGroup]:
         """
             Enumerate VGs via ``vgs --reportformat json``.
+
+            :raises StorageQueryError: When ``vgs`` fails.
         """
-        run_result = self._runner.run(
-            ["vgs", "--units", "b", "--reportformat", "json"], elevated=False,
-        )
-        if run_result.exit_code != 0:
-            return []
+        run_result = self._run_lvm_report(tool="vgs")
         vgs: list[VolumeGroup] = []
         try:
             data = json.loads(run_result.stdout)
@@ -271,12 +324,10 @@ class StorageManager(BaseFeatureManager):
     def list_lvs(self) -> list[LogicalVolume]:
         """
             Enumerate LVs via ``lvs --reportformat json``.
+
+            :raises StorageQueryError: When ``lvs`` fails.
         """
-        run_result = self._runner.run(
-            ["lvs", "--units", "b", "--reportformat", "json"], elevated=False,
-        )
-        if run_result.exit_code != 0:
-            return []
+        run_result = self._run_lvm_report(tool="lvs")
         lvs: list[LogicalVolume] = []
         try:
             data = json.loads(run_result.stdout)
@@ -291,6 +342,27 @@ class StorageManager(BaseFeatureManager):
                     size_bytes=_parse_lvm_size(entry.get("lv_size", "0")),
                 ))
         return lvs
+
+    def _run_lvm_report(self, *, tool: str) -> RunResult:
+        """
+            Run an LVM report command (``pvs`` / ``vgs`` / ``lvs``) with
+            the configured elevation; the LVM tools need root.
+
+            :param tool: The report command to run.
+
+            :returns: The :class:`RunResult` of a successful report.
+
+            :raises StorageQueryError: When the command exits non-zero.
+        """
+        command = [tool, "--units", "b", "--reportformat", "json"]
+        run_result = self._runner.run(command, elevated=self._config.elevated)
+        if run_result.exit_code != 0:
+            raise StorageQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+            )
+        return run_result
 
     def _dispatch(
         self,

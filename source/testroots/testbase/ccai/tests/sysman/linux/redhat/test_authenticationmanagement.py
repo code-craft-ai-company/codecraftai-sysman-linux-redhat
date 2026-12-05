@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.authenticationmanagement import (
     AuthActionStatus,
     AuthenticationManager,
@@ -578,7 +579,7 @@ def test_write_service_skipped_when_content_matches():
     am = AuthenticationManager(runner, AuthenticationManagerConfig())
     result = am.write_service("login", _PLAIN_PAM_CONTENT)
     testbase.assert_equal(result.status, AuthActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -596,9 +597,9 @@ def test_write_service_dispatches_tee_with_stdin():
     )
     result = am.write_service("login", _PLAIN_PAM_CONTENT)
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_equal(tee_calls[0]["args"], ["tee", "/etc/pam.d/login"])
+    testbase.assert_equal(tee_calls[0]["args"], atomic_write_command(path="/etc/pam.d/login"))
     testbase.assert_equal(tee_calls[0]["stdin"], _PLAIN_PAM_CONTENT)
     testbase.assert_true(tee_calls[0]["elevated"])
     return
@@ -642,7 +643,7 @@ def test_write_service_allows_override_when_opted_in():
         allow_overwrite_authselect=True,
     )
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     return
 
@@ -665,10 +666,10 @@ def test_write_dropin_creates_directory_then_writes():
     testbase.assert_equal(
         mkdir_calls[0]["args"], ["mkdir", "-p", "/etc/pam.d/sshd.d"],
     )
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(
-        tee_calls[0]["args"], ["tee", "/etc/pam.d/sshd.d/local"],
+        tee_calls[0]["args"], atomic_write_command(path="/etc/pam.d/sshd.d/local"),
     )
     return
 
@@ -720,7 +721,7 @@ def test_set_pwquality_directive_writes_when_changed():
     )
     result = am.set_pwquality_directive("minlen", "16")
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("minlen = 16" in tee_calls[0]["stdin"])
     testbase.assert_false("minlen = 12" in tee_calls[0]["stdin"])
@@ -748,7 +749,7 @@ def test_remove_pwquality_directive_strips_line():
     )
     result = am.remove_pwquality_directive("minlen")
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_false("minlen" in tee_calls[0]["stdin"])
     testbase.assert_true("minclass = 3" in tee_calls[0]["stdin"])
@@ -779,7 +780,7 @@ def test_set_faillock_directive_writes_change():
     )
     result = am.set_faillock_directive("deny", "10")
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("deny = 10" in tee_calls[0]["stdin"])
     return
@@ -945,7 +946,7 @@ def test_set_limit_writes_when_value_differs():
     )
     result = am.set_limit(entry=entry, drop_in="custom")
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("* soft nofile 4096" in tee_calls[0]["stdin"])
     return
@@ -1052,7 +1053,7 @@ def test_set_nss_sources_writes_change():
         db="passwd", sources=["files", "sss", "ldap"],
     )
     testbase.assert_equal(result.status, AuthActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     body = tee_calls[0]["stdin"]
     testbase.assert_true("passwd: files sss ldap" in body)
@@ -1096,10 +1097,10 @@ def test_dry_run_short_circuits_pwquality_set():
     am = AuthenticationManager(runner, config)
     result = am.set_pwquality_directive("minlen", "32")
     testbase.assert_equal(result.status, AuthActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     testbase.assert_equal(
-        result.command, ["tee", "/etc/security/pwquality.conf"],
+        result.command, atomic_write_command(path="/etc/security/pwquality.conf"),
     )
     return
 
@@ -1121,7 +1122,7 @@ def test_dry_run_short_circuits_limit_set():
     )
     result = am.set_limit(entry=entry, drop_in="custom")
     testbase.assert_equal(result.status, AuthActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 

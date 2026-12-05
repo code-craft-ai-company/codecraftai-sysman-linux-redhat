@@ -14,6 +14,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -157,7 +159,7 @@ class ScheduledTaskManager(BaseFeatureManager):
                 success=True, name=entry.name, dry_run=True,
             )
         run_result = self._runner.run(
-            ["tee", path], elevated=self._config.elevated, stdin=desired,
+            atomic_write_command(path=path), elevated=self._config.elevated, stdin=desired,
         )
         if run_result.exit_code != 0:
             return ScheduledTaskResult(
@@ -217,7 +219,7 @@ class ScheduledTaskManager(BaseFeatureManager):
 
         if needs_write:
             service_result = self._runner.run(
-                ["tee", service_path],
+                atomic_write_command(path=service_path),
                 elevated=self._config.elevated,
                 stdin=service_body,
             )
@@ -227,7 +229,7 @@ class ScheduledTaskManager(BaseFeatureManager):
                     error=service_result.stderr,
                 )
             timer_result = self._runner.run(
-                ["tee", timer_path],
+                atomic_write_command(path=timer_path),
                 elevated=self._config.elevated,
                 stdin=timer_body,
             )
@@ -262,6 +264,13 @@ class ScheduledTaskManager(BaseFeatureManager):
         """
             Delete a systemd timer + service pair.  Systemctl calls
             delegate to :class:`ServiceManager` (Part C seam).
+
+            A timer systemd does not know is not stopped or disabled
+            (removing a timer that is already gone succeeds).  A
+            ``stop`` / ``disable`` of a known timer that fails, and an
+            ``rm`` that fails, are reported as ``success=False``; the
+            unit files are not removed under a timer that could not be
+            stopped.
         """
         _ensure_valid_name(name)
         timer_unit = "{}.timer".format(name)
@@ -272,12 +281,26 @@ class ScheduledTaskManager(BaseFeatureManager):
             return ScheduledTaskResult(success=True, name=name, dry_run=True)
         # Part C: stop + disable via ServiceManager (replaces
         # systemctl disable --now <timer>).
-        self._service_manager.stop(timer_unit)
-        self._service_manager.disable(timer_unit)
-        self._runner.run(
+        timer_info = self._service_manager.query(timer_unit)
+        if timer_info.enabled_state != "not-found":
+            stop_result = self._service_manager.stop(timer_unit)
+            if stop_result.status == ActionStatus.FAILED:
+                return ScheduledTaskResult(
+                    success=False, name=name, error=stop_result.stderr,
+                )
+            disable_result = self._service_manager.disable(timer_unit)
+            if disable_result.status == ActionStatus.FAILED:
+                return ScheduledTaskResult(
+                    success=False, name=name, error=disable_result.stderr,
+                )
+        rm_result = self._runner.run(
             ["rm", "-f", timer_path, service_path],
             elevated=self._config.elevated,
         )
+        if rm_result.exit_code != 0:
+            return ScheduledTaskResult(
+                success=False, name=name, error=rm_result.stderr,
+            )
         self._service_manager.daemon_reload()
         return ScheduledTaskResult(success=True, name=name)
 
@@ -341,11 +364,18 @@ class ScheduledTaskManager(BaseFeatureManager):
     def _read(self, *, path: str) -> str:
         """
             Read a file via ``cat``, returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
 
 def _ensure_valid_name(name: str) -> None:

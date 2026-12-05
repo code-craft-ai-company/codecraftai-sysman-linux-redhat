@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.filesystemquotas import (
     FilesystemQuotaManager,
     FilesystemQuotaManagerConfig,
@@ -832,17 +833,24 @@ def test_get_grace_period_ext4_parses_repquota_t():
     return
 
 
-def test_get_grace_period_xfs_parses_timer():
+def test_get_grace_period_xfs_parses_state():
     """
-        ``get_grace_period`` on XFS parses ``xfs_quota timer``.
+        ``get_grace_period`` on XFS reads the grace times from
+        ``xfs_quota state -u`` (MYT-182 / D38: ``timer`` only sets
+        them).
     """
     runner = _MockRunner()
     _seed_findmnt_mounted(runner, mount="/mnt/xfs", fstype="xfs")
     body = "\n".join([
-        "Blocks grace time: 7days",
-        "Inodes grace time: 1day",
+        "User quota state on /mnt/xfs (/dev/sdb1)",
+        "  Accounting: ON",
+        "  Enforcement: ON",
+        "  Inode: #131 (2 blocks, 2 extents)",
+        "Blocks grace time: [7 days]",
+        "Inodes grace time: [1 day]",
+        "Realtime Blocks grace time: [7 days]",
     ]) + "\n"
-    runner.results[("xfs_quota", "-x", "-c", "timer -u", "/mnt/xfs")] = RunResult(
+    runner.results[("xfs_quota", "-x", "-c", "state -u", "/mnt/xfs")] = RunResult(
         exit_code=0, stdout=body, stderr="", command=["xfs_quota"],
     )
     manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
@@ -852,6 +860,42 @@ def test_get_grace_period_xfs_parses_timer():
     )
     testbase.assert_equal(grace.block_seconds, 7 * 86400)
     testbase.assert_equal(grace.inode_seconds, 1 * 86400)
+    return
+
+
+def test_get_grace_period_xfs_state_parses_clock_and_group_flag():
+    """
+        MYT-182: ``state -g`` is used for groups, and grace values with
+        an hh:mm:ss part (newer xfsprogs) or the "none" marker are
+        converted to seconds; the realtime line is ignored.
+    """
+    runner = _MockRunner()
+    _seed_findmnt_mounted(runner, mount="/mnt/xfs", fstype="xfs")
+    body = "\n".join([
+        "Group quota state on /mnt/xfs (/dev/sdb1)",
+        "  Accounting: ON",
+        "  Enforcement: ON",
+        "  Inode: #132 (1 blocks, 1 extents)",
+        "Blocks grace time: [1 day 02:30:15]",
+        "Blocks max warnings: 5",
+        "Inodes grace time: [--------]",
+        "Realtime Blocks grace time: [3 days 00:00:00]",
+    ]) + "\n"
+    runner.results[("xfs_quota", "-x", "-c", "state -g", "/mnt/xfs")] = RunResult(
+        exit_code=0, stdout=body, stderr="", command=["xfs_quota"],
+    )
+    manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
+    grace = manager.get_grace_period(
+        mount="/mnt/xfs",
+        target=QuotaTarget.GROUP,
+    )
+    testbase.assert_equal(grace.block_seconds, 86400 + 2 * 3600 + 30 * 60 + 15)
+    testbase.assert_equal(grace.inode_seconds, 0)
+    timer_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "xfs_quota" and any(a.startswith("timer") for a in c["args"])
+    ]
+    testbase.assert_equal(timer_calls, [])
     return
 
 
@@ -879,10 +923,10 @@ def test_define_project_writes_both_files():
         paths=["/mnt/xfs/archive"],
     )
     testbase.assert_equal(result.status, QuotaActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 2)
-    projects_writes = [c for c in tee_calls if c["args"][1] == "/etc/projects"]
-    projid_writes = [c for c in tee_calls if c["args"][1] == "/etc/projid"]
+    projects_writes = [c for c in tee_calls if c["args"][-1] == "/etc/projects"]
+    projid_writes = [c for c in tee_calls if c["args"][-1] == "/etc/projid"]
     testbase.assert_equal(len(projects_writes), 1)
     testbase.assert_equal(len(projid_writes), 1)
     testbase.assert_true("42:/mnt/xfs/archive" in projects_writes[0]["stdin"])
@@ -915,7 +959,7 @@ def test_define_project_skipped_when_already_defined():
         paths=["/mnt/xfs/archive"],
     )
     testbase.assert_equal(result.status, QuotaActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -942,10 +986,10 @@ def test_remove_project_strips_both_files():
     manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
     result = manager.remove_project(project_name="archive")
     testbase.assert_equal(result.status, QuotaActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 2)
-    projects_writes = [c for c in tee_calls if c["args"][1] == "/etc/projects"]
-    projid_writes = [c for c in tee_calls if c["args"][1] == "/etc/projid"]
+    projects_writes = [c for c in tee_calls if c["args"][-1] == "/etc/projects"]
+    projid_writes = [c for c in tee_calls if c["args"][-1] == "/etc/projid"]
     testbase.assert_true("42:/mnt/xfs/archive" not in projects_writes[0]["stdin"])
     testbase.assert_true("7:/mnt/xfs/other" in projects_writes[0]["stdin"])
     testbase.assert_true("archive:42" not in projid_writes[0]["stdin"])
@@ -968,7 +1012,7 @@ def test_remove_project_skipped_when_absent():
     manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
     result = manager.remove_project(project_name="archive")
     testbase.assert_equal(result.status, QuotaActionStatus.SKIPPED)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -1108,7 +1152,7 @@ def test_define_project_dry_run_does_not_write():
         project_id=99, project_name="dryproj", paths=["/mnt/x"],
     )
     testbase.assert_equal(result.status, QuotaActionStatus.DRY_RUN)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 0)
     return
 
@@ -1208,4 +1252,73 @@ def test_parse_repquota_output_user_section_only():
     testbase.assert_equal(entries[0].block_soft, 204800)
     testbase.assert_equal(entries[0].block_hard, 409600)
     testbase.assert_equal(entries[0].target, QuotaTarget.USER)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-182: xfs_quota units and the timer sub-command
+# ----------------------------------------------------------------------
+
+
+def test_set_user_quota_xfs_block_limits_carry_k_suffix():
+    """
+        ``xfs_quota limit`` reads a bare number as bytes; block limits
+        are sent with the ``k`` suffix (1-KiB blocks) and inode limits
+        with none.
+    """
+    runner = _MockRunner()
+    _seed_findmnt_mounted(runner, mount="/mnt/xfs", fstype="xfs")
+    runner.results[("xfs_quota", "-x", "-c", "report -u", "/mnt/xfs")] = RunResult(
+        exit_code=0, stdout="", stderr="", command=["xfs_quota"],
+    )
+    manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
+    limits = QuotaLimits(
+        block_soft=100, block_hard=200, inode_soft=300, inode_hard=400,
+    )
+    manager.set_user_quota(mount="/mnt/xfs", username="alice", limits=limits)
+    limit_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "xfs_quota"
+        and len(c["args"]) >= 4
+        and c["args"][3].startswith("limit ")
+    ]
+    testbase.assert_equal(len(limit_calls), 1)
+    tokens = limit_calls[0]["args"][3].split()
+    testbase.assert_true("bsoft=100k" in tokens)
+    testbase.assert_true("bhard=200k" in tokens)
+    testbase.assert_true("isoft=300" in tokens)
+    testbase.assert_true("ihard=400" in tokens)
+    return
+
+
+def test_set_grace_period_xfs_uses_block_and_inode_timers():
+    """
+        ``timer`` takes one value per sub-command: the block and inode
+        grace periods are sent as ``timer -u -b <s>`` and
+        ``timer -u -i <s>``.
+    """
+    runner = _MockRunner()
+    _seed_findmnt_mounted(runner, mount="/mnt/xfs", fstype="xfs")
+    manager = FilesystemQuotaManager(runner, FilesystemQuotaManagerConfig())
+    result = manager.set_grace_period(
+        mount="/mnt/xfs",
+        target=QuotaTarget.USER,
+        block_seconds=604800,
+        inode_seconds=86400,
+    )
+    testbase.assert_equal(result.status, QuotaActionStatus.SUCCESS)
+    timer_calls = [
+        c for c in runner.calls
+        if c["args"][0] == "xfs_quota" and "timer" in " ".join(c["args"])
+    ]
+    testbase.assert_equal(len(timer_calls), 1)
+    testbase.assert_equal(
+        timer_calls[0]["args"],
+        [
+            "xfs_quota", "-x",
+            "-c", "timer -u -b 604800",
+            "-c", "timer -u -i 86400",
+            "/mnt/xfs",
+        ],
+    )
     return

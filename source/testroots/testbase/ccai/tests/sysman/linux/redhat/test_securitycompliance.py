@@ -5,12 +5,15 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.runners.models import RunResult
 from ccai.sysman.linux.redhat.securitycompliance import (
+    ComplianceScanError,
     FilePermissionCheck,
     SecurityComplianceConfig,
     SecurityComplianceManager,
     SELinuxMode,
+    _apply_ssh_settings,
 )
 
 
@@ -147,7 +150,7 @@ def test_apply_ssh_hardening_writes_and_restarts():
     mgr = SecurityComplianceManager(runner, SecurityComplianceConfig(elevated=True))
     result = mgr.apply_ssh_hardening({"PermitRootLogin": "no"})
     testbase.assert_true(result.success)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("PermitRootLogin no" in tee_calls[0]["stdin"])
     restart_calls = [c for c in runner.calls if c["args"][:3] == ["systemctl", "restart", "sshd"]]
     testbase.assert_equal(len(restart_calls), 1)
@@ -371,4 +374,167 @@ def test_run_compliance_suite_summary_counts():
     testbase.assert_equal(summary["selinux_mode"], "enforcing")
     testbase.assert_equal(summary["world_writable_count"], 0)
     testbase.assert_equal(summary["suid_sgid_count"], 0)
+    return
+
+
+# ---------------------------------------------------------------------
+# MYT-109: apply_ssh_hardening validates before it installs
+# ---------------------------------------------------------------------
+
+
+def test_apply_ssh_hardening_rejected_config_is_not_installed():
+    """
+        When ``sshd -t`` rejects the candidate, sshd_config is not
+        replaced, sshd is not restarted and the candidate is removed.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/ssh/sshd_config")] = RunResult(
+        exit_code=0, stdout="PermitRootLogin yes\n", stderr="", command=["cat"],
+    )
+    runner.results[(
+        "sshd", "-t", "-f", "/etc/ssh/sshd_config.ccai-new",
+    )] = RunResult(
+        exit_code=255, stdout="", stderr="Bad configuration option",
+        command=["sshd"],
+    )
+    mgr = SecurityComplianceManager(runner, SecurityComplianceConfig(elevated=True))
+    result = mgr.apply_ssh_hardening({"PermitRootLogin": "no"})
+    testbase.assert_false(result.success)
+    testbase.assert_equal(result.error, "Bad configuration option")
+    restart_calls = [c for c in runner.calls if c["args"][:2] == ["systemctl", "restart"]]
+    testbase.assert_equal(len(restart_calls), 0)
+    mv_calls = [c for c in runner.calls if c["args"][0] == "mv"]
+    testbase.assert_equal(len(mv_calls), 0)
+    live_tee_calls = [
+        c for c in runner.calls
+        if c["args"] == atomic_write_command(path="/etc/ssh/sshd_config")
+    ]
+    testbase.assert_equal(len(live_tee_calls), 0)
+    rm_calls = [
+        c for c in runner.calls
+        if c["args"] == ["rm", "-f", "/etc/ssh/sshd_config.ccai-new"]
+    ]
+    testbase.assert_equal(len(rm_calls), 1)
+    return
+
+
+def test_apply_ssh_hardening_validates_then_moves_candidate_into_place():
+    """
+        The candidate is validated, the live file is backed up and the
+        candidate is moved into place before the restart.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/ssh/sshd_config")] = RunResult(
+        exit_code=0, stdout="PermitRootLogin yes\n", stderr="", command=["cat"],
+    )
+    mgr = SecurityComplianceManager(runner, SecurityComplianceConfig(elevated=True))
+    result = mgr.apply_ssh_hardening({"PermitRootLogin": "no"})
+    testbase.assert_true(result.success)
+    argvs = [c["args"] for c in runner.calls]
+    validate_index = argvs.index(["sshd", "-t", "-f", "/etc/ssh/sshd_config.ccai-new"])
+    backup_index = argvs.index(
+        ["cp", "-p", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.ccai-bak"]
+    )
+    move_index = argvs.index(
+        ["mv", "-f", "/etc/ssh/sshd_config.ccai-new", "/etc/ssh/sshd_config"]
+    )
+    restart_index = argvs.index(["systemctl", "restart", "sshd"])
+    testbase.assert_true(validate_index < backup_index)
+    testbase.assert_true(backup_index < move_index)
+    testbase.assert_true(move_index < restart_index)
+    return
+
+
+def test_apply_ssh_settings_handles_repeated_keyword():
+    """
+        A keyword that occurs twice is replaced in both places (the old
+        code raised KeyError on the second occurrence).
+    """
+    content = "PermitRootLogin yes\nX11Forwarding yes\nPermitRootLogin yes\n"
+    new_content = _apply_ssh_settings(
+        content=content, settings={"PermitRootLogin": "no"},
+    )
+    testbase.assert_equal(new_content.count("PermitRootLogin no"), 2)
+    testbase.assert_true("PermitRootLogin yes" not in new_content)
+    return
+
+
+def test_apply_ssh_settings_adds_new_keyword_before_match_block():
+    """
+        A keyword that is not present is added before the first Match
+        line, so it stays a global setting.
+    """
+    content = (
+        "Port 22\n"
+        "Match User deploy\n"
+        "    PasswordAuthentication yes\n"
+    )
+    new_content = _apply_ssh_settings(
+        content=content, settings={"PermitRootLogin": "no"},
+    )
+    testbase.assert_true(
+        new_content.index("PermitRootLogin no") < new_content.index("Match User deploy")
+    )
+    return
+
+
+def test_apply_ssh_settings_leaves_match_block_lines_alone():
+    """
+        A keyword inside a Match block is a conditional override and is
+        not rewritten; the global value is added before the block.
+    """
+    content = (
+        "Port 22\n"
+        "Match User deploy\n"
+        "    PasswordAuthentication yes\n"
+    )
+    new_content = _apply_ssh_settings(
+        content=content, settings={"PasswordAuthentication": "no"},
+    )
+    testbase.assert_true("    PasswordAuthentication yes" in new_content)
+    testbase.assert_true(
+        new_content.index("PasswordAuthentication no")
+        < new_content.index("Match User deploy")
+    )
+    return
+
+
+# ---------------------------------------------------------------------
+# MYT-283: a find scan that exits non-zero still found what it printed
+# ---------------------------------------------------------------------
+
+
+def test_find_world_writable_keeps_matches_when_find_exits_nonzero():
+    """
+        ``find`` exits 1 after an unreadable directory but still prints
+        its matches; they must be returned.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=1,
+        stdout="/srv/a\n/srv/b\n",
+        stderr="find: '/srv/private': Permission denied",
+        command=["find"],
+    ))
+    mgr = SecurityComplianceManager(runner, SecurityComplianceConfig())
+    files = mgr.find_world_writable_files(["/srv"])
+    testbase.assert_equal(files, ["/srv/a", "/srv/b"])
+    return
+
+
+def test_find_suid_sgid_raises_when_scan_times_out():
+    """
+        A scan that timed out is not a clean result: it raises.
+    """
+    runner = _MockRunner(default_result=RunResult(
+        exit_code=-1, stdout="", stderr="Command timed out",
+        command=["find"], timed_out=True,
+    ))
+    mgr = SecurityComplianceManager(runner, SecurityComplianceConfig())
+    raised = False
+    try:
+        mgr.find_suid_sgid_files(["/usr"])
+    except ComplianceScanError as err:
+        raised = True
+        testbase.assert_true(err.timed_out)
+    testbase.assert_true(raised)
     return

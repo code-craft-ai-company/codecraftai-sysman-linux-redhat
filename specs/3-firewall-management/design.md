@@ -8,7 +8,8 @@ The coordinator instantiates `FirewallManager` and calls its methods to perform 
 maintenance actions against the `firewalld` daemon via the `firewall-cmd` CLI.
 
 All state queries used for idempotency guards go through `firewall-cmd --zone=<zone>
---list-all` or `firewall-cmd --list-all-zones`. These are parsed in pure Python. All
+--list-all --permanent` (see Idempotency Guards); `query_zone()` / `query_all_zones()`
+use `firewall-cmd --zone=<zone> --list-all` and `firewall-cmd --list-all-zones`. These are parsed in pure Python. All
 system interaction is delegated to a command runner implementing the `ICommandRunner`
 interface. No direct file system access or `subprocess` calls are made inside the module.
 
@@ -239,8 +240,13 @@ as `query_zone()`.
 
 ## Idempotency Guards
 
-All idempotency checks call `query_zone()` first to obtain the current `ZoneInfo`, then
-compare the desired state to the current state in pure Python.
+All idempotency checks of the mutating verbs read the PERMANENT configuration of the
+zone (`firewall-cmd --zone=<zone> --list-all --permanent`, run with the mutation's
+elevation) to obtain the current `ZoneInfo`, then compare the desired state to the
+current state in pure Python.  The mutations change only the permanent configuration,
+so a rule added but not yet reloaded is seen, and a runtime-only rule does not make an
+add SKIP.  A failed probe yields `FAILED`, never `SKIPPED`.  `query_zone()` keeps
+reporting the runtime configuration.
 
 | Method | Guard | Field inspected |
 |---|---|---|

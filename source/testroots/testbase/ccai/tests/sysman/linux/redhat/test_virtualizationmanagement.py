@@ -1,13 +1,13 @@
 # Tests for the VirtualizationManager facade.
 
-import os
-
 from dataclasses import dataclass, field
 from typing import Callable, Optional
+from unittest import mock
 
 from ccai import testbase
 
 from ccai.sysman.linux.redhat.runners.models import RunResult
+from ccai.sysman.linux.redhat.runners.ssh import SSHCommandRunner
 from ccai.sysman.linux.redhat.virtualizationmanagement import (
     DomainInfo,
     NetworkInfo,
@@ -524,53 +524,51 @@ def test_set_autostart_enables_when_requested():
 # ----------------------------------------------------------------------
 
 
-def test_define_domain_runs_virsh_define_and_cleans_temp_file():
+def test_define_domain_delivers_xml_on_stdin():
     """
-        define_domain() writes the XML to a temp path, dispatches
-        ``virsh define <path>``, and removes the temp file even after
-        success.
+        define_domain() dispatches ``virsh define /dev/stdin`` with the
+        XML on stdin for every runner (MYT-620 / D38): a file written on
+        the controller would not exist on a remote target.
     """
     runner = _MockRunner(default_result=RunResult(
         exit_code=0, stdout="Domain webvm defined", stderr="",
         command=["virsh"],
     ))
     manager = _make_manager(runner=runner, elevated=True)
-    result = manager.define_domain(
-        xml_content="<domain type='kvm'><name>webvm</name></domain>",
-    )
+    xml_content = "<domain type='kvm'><name>webvm</name></domain>"
+    result = manager.define_domain(xml_content=xml_content)
     testbase.assert_equal(result.status, VirtActionStatus.SUCCESS)
 
     define_calls = [
         c for c in runner.calls if "define" in c["args"]
     ]
     testbase.assert_equal(len(define_calls), 1)
-    argv = define_calls[0]["args"]
-    # The last token is the temp XML path.
-    tmp_path = argv[-1]
-    testbase.assert_true(tmp_path.endswith(".xml"))
-    testbase.assert_true(not os.path.exists(tmp_path))
+    testbase.assert_equal(define_calls[0]["args"][-2:], ["define", "/dev/stdin"])
+    testbase.assert_equal(define_calls[0]["stdin"], xml_content)
+    testbase.assert_true(define_calls[0]["elevated"])
     return
 
 
-def test_define_domain_cleans_temp_file_on_failure():
+def test_define_domain_failure_maps_result_without_temp_file():
     """
-        define_domain() removes the temp file even when ``virsh define``
-        fails.
+        define_domain() reports FAILED when ``virsh define`` fails; no
+        temporary file is created on the controller.
     """
     runner = _MockRunner(default_result=RunResult(
         exit_code=1, stdout="", stderr="error: invalid XML",
         command=["virsh"],
     ))
     manager = _make_manager(runner=runner, elevated=True)
-    result = manager.define_domain(xml_content="<bad/>")
+    with mock.patch("tempfile.NamedTemporaryFile") as named_tmp:
+        result = manager.define_domain(xml_content="<bad/>")
     testbase.assert_equal(result.status, VirtActionStatus.FAILED)
+    testbase.assert_equal(named_tmp.call_count, 0)
 
     define_calls = [
         c for c in runner.calls if "define" in c["args"]
     ]
     testbase.assert_equal(len(define_calls), 1)
-    tmp_path = define_calls[0]["args"][-1]
-    testbase.assert_true(not os.path.exists(tmp_path))
+    testbase.assert_equal(define_calls[0]["args"][-1], "/dev/stdin")
     return
 
 
@@ -765,10 +763,10 @@ def test_list_networks_parses_virsh_net_list():
     return
 
 
-def test_define_network_writes_temp_xml_and_dispatches():
+def test_define_network_delivers_xml_on_stdin():
     """
-        define_network() dispatches ``virsh net-define <path>`` and
-        cleans up the temp file.
+        define_network() dispatches ``virsh net-define /dev/stdin`` with
+        the XML on stdin.
     """
     runner = _MockRunner(default_result=RunResult(
         exit_code=0, stdout="Network default defined", stderr="",
@@ -783,8 +781,10 @@ def test_define_network_writes_temp_xml_and_dispatches():
         c for c in runner.calls if "net-define" in c["args"]
     ]
     testbase.assert_equal(len(define_calls), 1)
-    tmp_path = define_calls[0]["args"][-1]
-    testbase.assert_true(not os.path.exists(tmp_path))
+    testbase.assert_equal(define_calls[0]["args"][-1], "/dev/stdin")
+    testbase.assert_equal(
+        define_calls[0]["stdin"], "<network><name>x</name></network>",
+    )
     return
 
 
@@ -887,10 +887,10 @@ def test_list_pools_parses_pool_list_details():
     return
 
 
-def test_define_pool_writes_temp_xml():
+def test_define_pool_delivers_xml_on_stdin():
     """
-        define_pool() dispatches ``virsh pool-define <path>`` and cleans
-        up the temp file.
+        define_pool() dispatches ``virsh pool-define /dev/stdin`` with
+        the XML on stdin.
     """
     runner = _MockRunner(default_result=RunResult(
         exit_code=0, stdout="Pool default defined", stderr="",
@@ -905,8 +905,10 @@ def test_define_pool_writes_temp_xml():
         c for c in runner.calls if "pool-define" in c["args"]
     ]
     testbase.assert_equal(len(pool_calls), 1)
-    tmp_path = pool_calls[0]["args"][-1]
-    testbase.assert_true(not os.path.exists(tmp_path))
+    testbase.assert_equal(pool_calls[0]["args"][-1], "/dev/stdin")
+    testbase.assert_equal(
+        pool_calls[0]["stdin"], "<pool type='dir'><name>default</name></pool>",
+    )
     return
 
 
@@ -1229,4 +1231,63 @@ def test_libvirtd_not_running_query_raises():
     except VirtualizationQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+class _FakeSshRunner(SSHCommandRunner):
+    """
+        An SSHCommandRunner that never connects: ``run`` records the
+        call and answers from a small script.  Used to exercise the
+        code paths that depend on the runner being remote.
+    """
+
+    def __init__(self, *, probe_exit_code: int = 0) -> None:
+        # Deliberately no super().__init__(): no connection is set up.
+        self.calls: list = []
+        self._probe_exit_code = probe_exit_code
+        return
+
+    def run(
+        self,
+        args,
+        *,
+        elevated=False,
+        cwd=None,
+        env=None,
+        timeout=None,
+        on_output=None,
+        on_error=None,
+        capture_output=True,
+        stdin=None,
+    ) -> RunResult:
+        self.calls.append({
+            "args": list(args), "elevated": elevated, "stdin": stdin,
+        })
+        exit_code = 0
+        if list(args[:2]) == ["test", "-f"]:
+            exit_code = self._probe_exit_code
+        return RunResult(
+            exit_code=exit_code, stdout="", stderr="", command=list(args),
+        )
+
+
+def test_define_domain_over_ssh_delivers_xml_on_stdin():
+    """
+        MYT-620: with the SSH runner a temp file on the controller does
+        not exist on the target; the XML is delivered on stdin and
+        virsh reads ``/dev/stdin``.
+    """
+    runner = _FakeSshRunner()
+    config = VirtualizationManagerConfig(elevated=True)
+    manager = VirtualizationManager(runner=runner, config=config)
+    xml_content = "<domain type='kvm'><name>webvm</name></domain>"
+    result = manager.define_domain(xml_content=xml_content)
+    testbase.assert_equal(result.status, VirtActionStatus.SUCCESS)
+
+    define_calls = [
+        c for c in runner.calls if "define" in c["args"]
+    ]
+    testbase.assert_equal(len(define_calls), 1)
+    testbase.assert_equal(define_calls[0]["args"][-1], "/dev/stdin")
+    testbase.assert_equal(define_calls[0]["stdin"], xml_content)
     return

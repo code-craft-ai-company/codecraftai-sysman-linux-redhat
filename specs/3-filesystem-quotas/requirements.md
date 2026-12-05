@@ -170,7 +170,9 @@ the soft limit.
    appropriate time format.
 3. WHEN the coordinator queries the grace period THE SYSTEM SHALL
    return a `GracePeriod` record with `block_seconds` and
-   `inode_seconds`.
+   `inode_seconds` (on XFS read from `xfs_quota -x -c "state
+   -u|-g|-p"`, whose `Blocks grace time:` / `Inodes grace time:`
+   lines report them; `timer` only sets values).
 
 ---
 

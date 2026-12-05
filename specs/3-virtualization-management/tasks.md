@@ -33,9 +33,8 @@ implementation.
 - [ ] 8. Implement `_dispatch(command, detail=None, stdin=None)` —
   dry-run short-circuit + result mapping
 
-- [ ] 9. Implement `_write_temp_xml(content)` context manager /
-  helper that writes via `tee` to a temp path and cleans up in a
-  `finally` block
+- [ ] 9. Implement `_define_from_xml(...)`: `virsh <verb> /dev/stdin`
+  with the XML on stdin (no temp file)
 
 ## Domain Lifecycle
 
@@ -58,8 +57,8 @@ implementation.
 
 ## Domain Definition
 
-- [ ] 14. Implement `define_domain(xml_content)` — temp-file +
-  `virsh define`; cleanup guaranteed
+- [ ] 14. Implement `define_domain(xml_content)` — `virsh define
+  /dev/stdin` with the XML on stdin
   - _Requirements: 2.1_
 
 - [ ] 15. Implement `undefine_domain(name, remove_storage=False,
@@ -127,7 +126,7 @@ implementation.
 - [ ] 29. Tests for lifecycle SKIPPED branches (start when running,
   stop when already off)
 
-- [ ] 30. Tests for `define_domain` temp-file cleanup on success
+- [ ] 30. Tests for `define_domain` XML-on-stdin delivery on success
   AND on failure
 
 - [ ] 31. Tests for `create_vm` idempotency and `replace=True`

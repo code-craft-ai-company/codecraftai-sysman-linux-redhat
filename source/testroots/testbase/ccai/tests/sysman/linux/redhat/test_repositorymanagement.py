@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.repositorymanagement import (
     RepoActionStatus,
     RepoDefinition,
@@ -70,7 +71,7 @@ def test_add_writes_new_repo_file():
         gpg_key="https://example.com/RPM-GPG-KEY",
     ))
     testbase.assert_equal(result.status, RepoActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("[app]" in tee_calls[0]["stdin"])
     testbase.assert_true("enabled=1" in tee_calls[0]["stdin"])

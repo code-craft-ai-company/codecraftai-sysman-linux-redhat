@@ -34,6 +34,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -44,7 +46,6 @@ from ccai.sysman.linux.redhat.featurebase import (
 _AUTHSELECT = "authselect"
 _FAILLOCK = "faillock"
 _CAT = "cat"
-_TEE = "tee"
 _RM = "rm"
 _MKDIR = "mkdir"
 
@@ -466,7 +467,7 @@ class AuthenticationManager(BaseFeatureManager):
         if existing == content:
             skipped = self._build_skipped(
                 detail=path, subsystem=service,
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
@@ -481,7 +482,7 @@ class AuthenticationManager(BaseFeatureManager):
                 )
 
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=path,
             stdin=content,
             operation="write_service",
@@ -516,7 +517,7 @@ class AuthenticationManager(BaseFeatureManager):
         if existing == content:
             skipped = self._build_skipped(
                 detail=dropin_path, subsystem=service,
-                command=[_TEE, dropin_path],
+                command=atomic_write_command(path=dropin_path),
             )
             return skipped
 
@@ -531,7 +532,7 @@ class AuthenticationManager(BaseFeatureManager):
             return mkdir_result
 
         rtnval = self._dispatch(
-            command=[_TEE, dropin_path],
+            command=atomic_write_command(path=dropin_path),
             detail=dropin_path,
             stdin=content,
             operation="write_dropin",
@@ -571,7 +572,7 @@ class AuthenticationManager(BaseFeatureManager):
         if existing_kv.get(key) == value:
             skipped = self._build_skipped(
                 detail="{}={}".format(key, value), subsystem="pwquality",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
@@ -579,7 +580,7 @@ class AuthenticationManager(BaseFeatureManager):
             text=existing_text, key=key, value=value,
         )
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail="{}={}".format(key, value),
             stdin=new_text,
             operation="set_pwquality_directive",
@@ -600,13 +601,13 @@ class AuthenticationManager(BaseFeatureManager):
         if key not in existing_kv:
             skipped = self._build_skipped(
                 detail=key, subsystem="pwquality",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
         new_text = _remove_keyvalue_line(text=existing_text, key=key)
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=key,
             stdin=new_text,
             operation="remove_pwquality_directive",
@@ -655,7 +656,7 @@ class AuthenticationManager(BaseFeatureManager):
         if existing_kv.get(key) == value:
             skipped = self._build_skipped(
                 detail=detail_text, subsystem="faillock",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
@@ -663,7 +664,7 @@ class AuthenticationManager(BaseFeatureManager):
             text=existing_text, key=key, value=value,
         )
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=detail_text,
             stdin=new_text,
             operation="set_faillock_directive",
@@ -683,13 +684,13 @@ class AuthenticationManager(BaseFeatureManager):
         if key not in existing_kv:
             skipped = self._build_skipped(
                 detail=key, subsystem="faillock",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
         new_text = _remove_keyvalue_line(text=existing_text, key=key)
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=key,
             stdin=new_text,
             operation="remove_faillock_directive",
@@ -823,7 +824,7 @@ class AuthenticationManager(BaseFeatureManager):
                 skipped = self._build_skipped(
                     detail=_render_limit_line(entry=entry),
                     subsystem="limits",
-                    command=[_TEE, path],
+                    command=atomic_write_command(path=path),
                 )
                 return skipped
 
@@ -831,7 +832,7 @@ class AuthenticationManager(BaseFeatureManager):
             text=existing_text, entry=entry,
         )
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=_render_limit_line(entry=entry),
             stdin=new_text,
             operation="set_limit",
@@ -871,7 +872,7 @@ class AuthenticationManager(BaseFeatureManager):
             skipped = self._build_skipped(
                 detail=_render_limit_line(entry=entry),
                 subsystem="limits",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
@@ -887,7 +888,7 @@ class AuthenticationManager(BaseFeatureManager):
             return rtnval
 
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail=_render_limit_line(entry=entry),
             stdin=new_text,
             operation="remove_limit",
@@ -932,7 +933,7 @@ class AuthenticationManager(BaseFeatureManager):
             skipped = self._build_skipped(
                 detail="{}: {}".format(db, " ".join(requested_sources)),
                 subsystem="nsswitch",
-                command=[_TEE, path],
+                command=atomic_write_command(path=path),
             )
             return skipped
 
@@ -940,7 +941,7 @@ class AuthenticationManager(BaseFeatureManager):
             text=existing_text, db=db, sources=requested_sources,
         )
         rtnval = self._dispatch(
-            command=[_TEE, path],
+            command=atomic_write_command(path=path),
             detail="{}: {}".format(db, " ".join(requested_sources)),
             stdin=new_text,
             operation="set_nss_sources",
@@ -990,17 +991,23 @@ class AuthenticationManager(BaseFeatureManager):
 
     def _read_file(self, *, path: str) -> str:
         """
-            Read a file via ``cat``.  Returns empty string on any
-            non-zero exit (treats "missing file" the same as "empty
-            file" for upsert idempotency).
+            Read a file via ``cat`` with the configured elevation (the
+            elevation the write verbs use).  Returns an empty string
+            when the file is absent (treats "missing file" the same as
+            "empty file" for upsert idempotency).
+
+            :raises FileReadError: When the read fails for any reason
+                                   other than the file being absent; the
+                                   caller must not rewrite the file from
+                                   an empty baseline.
         """
-        run_result = self._runner.run(
-            [_CAT, path], elevated=False,
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
         )
-        if run_result.exit_code != 0:
+        if content is None:
             empty: str = ""
             return empty
-        rtnval = run_result.stdout
+        rtnval = content
         return rtnval
 
     def _build_skipped(

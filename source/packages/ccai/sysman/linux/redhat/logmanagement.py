@@ -14,6 +14,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -132,7 +134,7 @@ class LogManagementError(Exception):
         return
 
 
-_SIZE_BYTES_PATTERN = re.compile(r"(\d+)\s*(B|K|M|G|T)?", re.IGNORECASE)
+_SIZE_BYTES_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*([BKMGT])?", re.IGNORECASE)
 
 _SIZE_MULTIPLIERS = {
     "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3, "t": 1024 ** 4,
@@ -300,10 +302,10 @@ class LogManager(BaseFeatureManager):
             return LogActionResult(
                 status=LogActionStatus.DRY_RUN,
                 detail=path,
-                command=["tee", path],
+                command=atomic_write_command(path=path),
             )
         run_result = self._runner.run(
-            ["tee", path],
+            atomic_write_command(path=path),
             elevated=self._config.elevated,
             stdin=content,
         )
@@ -389,11 +391,18 @@ class LogManager(BaseFeatureManager):
     def _read_file(self, *, path: str) -> str:
         """
             Read a file via ``cat`` returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
 
 def _parse_disk_usage(*, stdout: str) -> JournalDiskUsage:
@@ -418,17 +427,17 @@ def _parse_size_token(*, token: str) -> int:
     """
         Parse ``1.2G`` / ``512M`` / ``123`` into an approximate byte count.
     """
-    match = _SIZE_BYTES_PATTERN.match(token)
+    match = _SIZE_BYTES_PATTERN.fullmatch(token.strip())
     if match is None:
         return 0
     number_str = match.group(1)
     unit = (match.group(2) or "B").lower()
     try:
-        number = int(number_str)
+        number = float(number_str)
     except ValueError:
         return 0
     multiplier = _SIZE_MULTIPLIERS.get(unit, 1)
-    return number * multiplier
+    return int(number * multiplier)
 
 
 def _render_logrotate(*, config: LogrotateConfig) -> str:

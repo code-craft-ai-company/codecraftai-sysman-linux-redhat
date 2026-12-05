@@ -20,6 +20,7 @@
 import base64
 import hashlib
 import os
+import secrets
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     FeatureActionResult,
     FeatureConfig,
     SanitisedDispatchMixin,
+    atomic_write_command,
 )
 
 
@@ -40,10 +42,12 @@ from ccai.sysman.linux.redhat.featurebase import (
 # Module-level command constants
 # ----------------------------------------------------------------------
 
-_TEE     = "tee"
 _RM      = "rm"
 _TEST    = "test"
 _CHMOD   = "chmod"
+# Random bytes in the name of the temporary openssl config file.
+_TMP_CONFIG_TOKEN_BYTES = 16
+
 _OPENSSL = "openssl"
 _GETCERT = "getcert"
 _CERTBOT = "certbot"
@@ -340,7 +344,7 @@ class CertificateIssuanceManager(SanitisedDispatchMixin, BaseFeatureManager):
         * ``certbot`` — ACME issuance and renewal.
 
         File I/O (private-key creation, temp OpenSSL config writes,
-        chmod) routes through the runner via ``tee`` / ``rm`` /
+        chmod) routes through the runner via :func:`atomic_write_command` (temp file + ``mv``) / ``rm`` /
         ``chmod`` / ``test``.  Private-key passphrases and ACME-plugin
         credentials flow on runner ``stdin`` only; the recorded
         ``command`` field on the returned
@@ -1061,7 +1065,7 @@ class CertificateIssuanceManager(SanitisedDispatchMixin, BaseFeatureManager):
         tmp_config_path = self._tmp_config_path(spec=spec)
         config_text = _render_openssl_config(spec=spec)
 
-        write_command = [_TEE, tmp_config_path]
+        write_command = atomic_write_command(path=tmp_config_path)
         write_result = self._runner.run(
             list(write_command),
             elevated=self._config.elevated,
@@ -1160,13 +1164,22 @@ class CertificateIssuanceManager(SanitisedDispatchMixin, BaseFeatureManager):
 
     def _tmp_config_path(self, *, spec: CsrSpec) -> str:
         """
-            Compute a stable per-spec temp-config path under
-            ``config.tmp_dir``.
+            Compute the temp-config path under ``config.tmp_dir`` for
+            one ``openssl req`` call.
+
+            The name carries 128 random bits, so a local user of the
+            target cannot predict it and pre-create the path (as a
+            symlink, or as a file they own and could rewrite before
+            ``openssl`` loads it).  A fresh name is used on every call.
+
+            :param spec: The request the config is rendered for (the
+                         name no longer depends on it).
+
+            :returns: The path of the temp config file.
         """
         cfg = self._typed_config()
-        slug_source = "{}::{}".format(spec.csr_path, spec.subject.common_name)
-        slug = hashlib.sha256(slug_source.encode("utf-8")).hexdigest()[:16]
-        rtnval = "{}/ccai_openssl_{}.cnf".format(cfg.tmp_dir, slug)
+        token = secrets.token_hex(_TMP_CONFIG_TOKEN_BYTES)
+        rtnval = "{}/ccai_openssl_{}.cnf".format(cfg.tmp_dir, token)
         return rtnval
 
     # ------------------------------------------------------------------

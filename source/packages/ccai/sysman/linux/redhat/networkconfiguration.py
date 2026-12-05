@@ -11,6 +11,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -362,11 +364,18 @@ class NetworkConfigurator(BaseFeatureManager):
     def _read(self, path: str) -> str:
         """
             Read a file via ``cat`` returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _write(
         self,
@@ -376,9 +385,9 @@ class NetworkConfigurator(BaseFeatureManager):
         detail: str,
     ) -> NetworkActionResult:
         """
-            Write content via ``tee`` honouring dry-run.
+            Write content via :func:`atomic_write_command` (temp file + ``mv``) honouring dry-run.
         """
-        command = ["tee", path]
+        command = atomic_write_command(path=path)
         if self._config.dry_run:
             return NetworkActionResult(
                 status=NetworkActionStatus.DRY_RUN, detail=detail,
@@ -520,10 +529,8 @@ def _upsert_chrony_server(*, content: str, address: str) -> str:
     """
         Ensure ``server <address> iburst`` is present in chrony.conf.
     """
-    needle = "server {}".format(address)
     for line in content.splitlines():
-        stripped = line.strip()
-        if stripped.startswith(needle):
+        if _is_chrony_source_line(line=line, address=address):
             return content
     new_line = "server {} iburst".format(address)
     body = content
@@ -538,11 +545,9 @@ def _remove_chrony_server(*, content: str, address: str) -> str:
         Remove ``server <address>`` lines from chrony.conf.
     """
     kept: list[str] = []
-    needle = "server {}".format(address)
     removed = False
     for raw in content.splitlines():
-        stripped = raw.strip()
-        if stripped.startswith(needle):
+        if _is_chrony_source_line(line=raw, address=address):
             removed = True
             continue
         kept.append(raw)
@@ -552,3 +557,22 @@ def _remove_chrony_server(*, content: str, address: str) -> str:
     if len(body) > 0 and not body.endswith("\n"):
         body = body + "\n"
     return body
+
+
+# chrony.conf directives that name a time source by address.
+_CHRONY_SOURCE_DIRECTIVES = ("server", "pool")
+
+
+def _is_chrony_source_line(*, line: str, address: str) -> bool:
+    """
+        Return True when ``line`` is a ``server``/``pool`` directive whose
+        address field equals ``address`` exactly.  A prefix is not a
+        match: ``10.0.0.1`` must not select ``10.0.0.10``.
+    """
+    tokens = line.split()
+    if len(tokens) < 2:
+        return False
+    if tokens[0] not in _CHRONY_SOURCE_DIRECTIVES:
+        return False
+    rtnval = tokens[1] == address
+    return rtnval

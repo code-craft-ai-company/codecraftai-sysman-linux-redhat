@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.logmanagement import (
     JournalQueryParams,
     LogActionStatus,
@@ -169,7 +170,7 @@ def test_write_logrotate_dropin_writes_file_when_new():
     cfg = LogrotateConfig(log_path="/var/log/app/*.log", rotate=5, frequency="daily")
     result = lm.write_logrotate_dropin("app", cfg)
     testbase.assert_equal(result.status, LogActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("rotate 5" in tee_calls[0]["stdin"])
     return
@@ -211,4 +212,34 @@ def test_query_logrotate_dropin_reports_existence():
     state = lm.query_logrotate_dropin("app")
     testbase.assert_true(state.exists)
     testbase.assert_equal(state.content, "config-body\n")
+    return
+
+
+def test_journal_disk_usage_parses_decimal_size():
+    """
+        MYT-469: ``1.2G`` is 1.2 GiB, not 1 byte.
+    """
+    stdout = "Archived and active journals take up 1.2G in the file system.\n"
+    runner = _MockRunner()
+    runner.results[("journalctl", "--disk-usage", "--no-pager")] = RunResult(
+        exit_code=0, stdout=stdout, stderr="", command=["journalctl"],
+    )
+    lm = LogManager(runner, LogManagerConfig())
+    usage = lm.journal_disk_usage()
+    testbase.assert_equal(usage.size_bytes, int(1.2 * 1024 ** 3))
+    return
+
+
+def test_journal_disk_usage_parses_megabyte_size():
+    """
+        MYT-469: ``104.0M`` is 104 MiB.
+    """
+    stdout = "Archived and active journals take up 104.0M in the file system.\n"
+    runner = _MockRunner()
+    runner.results[("journalctl", "--disk-usage", "--no-pager")] = RunResult(
+        exit_code=0, stdout=stdout, stderr="", command=["journalctl"],
+    )
+    lm = LogManager(runner, LogManagerConfig())
+    usage = lm.journal_disk_usage()
+    testbase.assert_equal(usage.size_bytes, 104 * 1024 ** 2)
     return

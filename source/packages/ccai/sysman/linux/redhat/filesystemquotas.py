@@ -22,6 +22,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    atomic_write_command,
 )
 
 
@@ -99,10 +100,12 @@ class QuotaLimits:
     """
         Soft / hard block / inode limits for a quota record.
 
-        ``block_*`` are in 1-KiB blocks for ext-family filesystems
-        (the unit ``setquota`` accepts on the command line) and in
-        512-byte blocks for XFS (the unit ``xfs_quota report``
-        emits).  Callers that want to interoperate with the
+        ``block_*`` are in 1-KiB blocks on every filesystem: the
+        unit ``setquota`` accepts on the command line for the
+        ext family, and the unit ``xfs_quota report`` emits for XFS.
+        For XFS the values are passed to ``xfs_quota limit`` with an
+        explicit ``k`` suffix, because ``limit`` reads a bare number
+        as a byte count.  Callers that want to interoperate with the
         higher-level cross-OS contract are responsible for any
         bytes-vs-blocks conversion at the layer above.
 
@@ -766,12 +769,14 @@ class FilesystemQuotaManager(BaseFeatureManager):
         fstype = self._fstype_of(mount=mount)
 
         if fstype == _XFS_FSTYPE:
+            # ``timer`` only sets values; the grace times are reported
+            # by ``state``, restricted here to the target's quota type.
             xfs_target_flag = _xfs_target_flag(target=target)
             command = [
                 _XFS_QUOTA,
                 "-x",
                 "-c",
-                "timer {}".format(xfs_target_flag),
+                "state {}".format(xfs_target_flag),
                 mount,
             ]
             run_result = self._runner.run(list(command), elevated=False)
@@ -781,7 +786,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
                     exit_code=run_result.exit_code,
                     stderr=run_result.stderr,
                 )
-            block_seconds, inode_seconds = _parse_xfs_timer(
+            block_seconds, inode_seconds = _parse_xfs_state_grace(
                 stdout=run_result.stdout,
             )
             rtnval = GracePeriod(
@@ -833,13 +838,22 @@ class FilesystemQuotaManager(BaseFeatureManager):
         fstype = self._fstype_of(mount=mount)
 
         if fstype == _XFS_FSTYPE:
+            # ``timer [-g|-p|-u] [-bir] value``: one value per
+            # sub-command, selected with -b (blocks) / -i (inodes).  A
+            # second number would be read as a user id.
             xfs_target_flag = _xfs_target_flag(target=target)
-            xfs_command_text = "timer {} {} {}".format(
-                xfs_target_flag,
-                block_seconds,
-                inode_seconds,
+            xfs_block_text = "timer {} -b {}".format(
+                xfs_target_flag, block_seconds,
             )
-            command = [_XFS_QUOTA, "-x", "-c", xfs_command_text, mount]
+            xfs_inode_text = "timer {} -i {}".format(
+                xfs_target_flag, inode_seconds,
+            )
+            command = [
+                _XFS_QUOTA, "-x",
+                "-c", xfs_block_text,
+                "-c", xfs_inode_text,
+                mount,
+            ]
         else:
             kind_flag = "-u" if target is QuotaTarget.USER else "-g"
             command = [
@@ -916,7 +930,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
                 status=QuotaActionStatus.DRY_RUN,
                 detail=project_name,
                 mount=None,
-                command=["tee", config.projects_file],
+                command=atomic_write_command(path=config.projects_file),
             )
             return dry_result
 
@@ -957,7 +971,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
             detail=project_name,
             mount=None,
             exit_code=0,
-            command=["tee", config.projects_file],
+            command=atomic_write_command(path=config.projects_file),
         )
         return rtnval
 
@@ -1004,7 +1018,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
                 status=QuotaActionStatus.DRY_RUN,
                 detail=project_name,
                 mount=None,
-                command=["tee", config.projects_file],
+                command=atomic_write_command(path=config.projects_file),
             )
             return dry_result
 
@@ -1045,7 +1059,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
             detail=project_name,
             mount=None,
             exit_code=0,
-            command=["tee", config.projects_file],
+            command=atomic_write_command(path=config.projects_file),
         )
         return rtnval
 
@@ -1186,7 +1200,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
         content: str,
     ):
         """
-            Write ``content`` to ``path`` via ``tee`` so the I/O
+            Write ``content`` to ``path`` via :func:`atomic_write_command` (temp file + ``mv``) so the I/O
             path goes through the runner (and therefore through
             elevation / SSH transport / aspects).
 
@@ -1194,7 +1208,7 @@ class FilesystemQuotaManager(BaseFeatureManager):
             :param content: New file content.
         """
         rtnval = self._runner.run(
-            [_TEE_TOOL, path],
+            atomic_write_command(path=path),
             elevated=self._config.elevated,
             stdin=content,
         )
@@ -1284,8 +1298,12 @@ class FilesystemQuotaManager(BaseFeatureManager):
 
         if fstype == _XFS_FSTYPE:
             xfs_target_flag = _xfs_target_flag(target=target)
+            # xfs_quota reads a bare block limit as BYTES; the ``k``
+            # suffix makes it the 1-KiB unit that ``report`` prints,
+            # so the SKIPPED guard below compares like with like.
+            # Inode limits take no suffix.
             xfs_command_text = (
-                "limit {flag} bsoft={bs} bhard={bh} isoft={is_} ihard={ih} {name}"
+                "limit {flag} bsoft={bs}k bhard={bh}k isoft={is_} ihard={ih} {name}"
             ).format(
                 flag=xfs_target_flag,
                 bs=limits.block_soft,
@@ -1406,7 +1424,6 @@ class FilesystemQuotaManager(BaseFeatureManager):
 # ----------------------------------------------------------------------
 
 _CAT_TOOL = "cat"
-_TEE_TOOL = "tee"
 
 
 # ----------------------------------------------------------------------
@@ -2013,29 +2030,78 @@ def _parse_xfs_report(
     return rtnval
 
 
-def _parse_xfs_timer(*, stdout: str) -> tuple[int, int]:
+def _parse_xfs_state_grace(*, stdout: str) -> tuple[int, int]:
     """
-        Parse ``xfs_quota -x -c "timer ..."`` output and return
-        ``(block_seconds, inode_seconds)``.  Defaults to ``(0, 0)``
-        when the output cannot be parsed.
+        Parse the grace times from ``xfs_quota -x -c "state -u|-g|-p"
+        <mount>`` output and return ``(block_seconds, inode_seconds)``.
 
-        :param stdout: Raw xfs_quota timer stdout.
+        ``state`` prints one line per limit kind, for example::
+
+            Blocks grace time: [7 days]
+            Inodes grace time: [7 days 00:00:30]
+            Realtime Blocks grace time: [--------]
+
+        (older xfsprogs print the hh:mm:ss part only when it is not
+        zero).  The realtime line is ignored.  A value that cannot be
+        parsed, or the ``[--------]`` / ``[------]`` "none" marker,
+        counts as ``0``.
+
+        :param stdout: Raw ``xfs_quota state`` stdout.
     """
     block_seconds = 0
     inode_seconds = 0
+    block_seen = False
+    inode_seen = False
 
     for raw_line in stdout.splitlines():
         stripped = raw_line.strip().lower()
-        if len(stripped) == 0:
+        if stripped.startswith("blocks grace time:") and not block_seen:
+            value_text = stripped[len("blocks grace time:"):]
+            block_seconds = _parse_xfs_time_text(text=value_text)
+            block_seen = True
             continue
-        if "blocks grace time" in stripped or "blocks time" in stripped:
-            block_seconds = _extract_seconds(line=stripped)
-            continue
-        if "inodes grace time" in stripped or "inodes time" in stripped:
-            inode_seconds = _extract_seconds(line=stripped)
+        if stripped.startswith("inodes grace time:") and not inode_seen:
+            value_text = stripped[len("inodes grace time:"):]
+            inode_seconds = _parse_xfs_time_text(text=value_text)
+            inode_seen = True
             continue
 
     rtnval = (block_seconds, inode_seconds)
+    return rtnval
+
+
+def _parse_xfs_time_text(*, text: str) -> int:
+    """
+        Convert an ``xfs_quota`` time value such as ``[7 days]``,
+        ``[1 day 02:00:00]`` or ``[01:30:00]`` into seconds.
+
+        :param text: The value text (brackets optional).
+
+        :returns: The number of seconds; ``0`` for the "none" marker
+                  or a value that cannot be parsed.
+    """
+    cleaned = text.strip().strip("[]").strip()
+    tokens = cleaned.split()
+    total = 0
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if _is_integer_token(token=token) and index + 1 < len(tokens) and \
+                tokens[index + 1] in ("day", "days"):
+            total += int(token) * 86400
+            index += 2
+            continue
+        clock_parts = token.split(":")
+        if len(clock_parts) == 3 and all(_is_integer_token(token=part) for part in clock_parts):
+            total += int(clock_parts[0]) * 3600
+            total += int(clock_parts[1]) * 60
+            total += int(clock_parts[2])
+            index += 1
+            continue
+        # Anything else ('--------', an unknown word) contributes nothing.
+        index += 1
+
+    rtnval = total
     return rtnval
 
 

@@ -13,8 +13,27 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    atomic_write_command,
+    read_file_checked,
 )
 from ccai.sysman.linux.redhat.runners.models import RunResult
+
+
+# ``passwd -S`` state tokens for a locked password: shadow-utils prints
+# ``L``; the Red Hat ``passwd`` package is reported to print ``LK``.
+# Both are accepted.
+_PASSWD_LOCKED_FLAGS = ("L", "LK")
+
+# ``stat -c %F`` descriptions accepted for the paths root writes on
+# behalf of a user.  ``stat`` does not follow a symbolic link, so a link
+# planted by the account owner is reported as such and refused.
+_STAT_DIRECTORY_TYPES = ("directory",)
+_STAT_REGULAR_FILE_TYPES = ("regular file", "regular empty file")
+
+# ``authorized_keys`` and ``.ssh`` are written AS THE ACCOUNT OWNER
+# (``sudo -n -u <user> -- <command>``), so a link the owner planted can
+# only ever reach files the owner may write anyway (MYT-023 / D38).
+_SUDO = "sudo"
 
 
 # Re-export ActionStatus at module level — callers and tests import it
@@ -586,6 +605,12 @@ class UserManager(BaseFeatureManager):
         if info is None:
             raise UserNotFoundError(username=username)
 
+        refusal = self._check_ssh_paths(
+            username=username, home=info.home, uid=info.uid,
+        )
+        if refusal is not None:
+            return refusal
+
         existing_keys = self._read_authorized_keys(home=info.home)
         normalized_key = public_key.strip()
         if normalized_key in existing_keys:
@@ -601,6 +626,8 @@ class UserManager(BaseFeatureManager):
             username=username,
             home=info.home,
             keys=new_keys,
+            uid=info.uid,
+            gid=info.gid,
         )
 
     def remove_ssh_key(
@@ -614,6 +641,12 @@ class UserManager(BaseFeatureManager):
         info = self.query(username)
         if info is None:
             raise UserNotFoundError(username=username)
+
+        refusal = self._check_ssh_paths(
+            username=username, home=info.home, uid=info.uid,
+        )
+        if refusal is not None:
+            return refusal
 
         existing_keys = self._read_authorized_keys(home=info.home)
         normalized_key = public_key.strip()
@@ -629,6 +662,8 @@ class UserManager(BaseFeatureManager):
             username=username,
             home=info.home,
             keys=new_keys,
+            uid=info.uid,
+            gid=info.gid,
         )
 
     def _write_user(
@@ -682,21 +717,111 @@ class UserManager(BaseFeatureManager):
         if len(parts) < 2:
             return False
         flag = parts[1]
-        is_locked = flag == "L"
+        is_locked = flag in _PASSWD_LOCKED_FLAGS
         return is_locked
+
+    def _check_ssh_paths(
+        self,
+        *,
+        username: str,
+        home: str,
+        uid: int,
+    ) -> Optional[UserActionResult]:
+        """
+            Inspect ``<home>/.ssh`` and ``<home>/.ssh/authorized_keys``
+            before they are read and rewritten with elevated rights.
+
+            The home directory belongs to the account owner, who can
+            plant a symbolic link (or a hard link) there; the ``cat``
+            that reads the key file runs with the configured elevation
+            and would follow it (the writes run as the owner, see
+            :meth:`_write_authorized_keys`).  Each path that exists must
+            therefore be of the expected type, be owned by the user or
+            by root, and (for the key file) have a single link.
+
+            :param username: Login name (for the result).
+            :param home: The user's home directory.
+            :param uid: The user's numeric id.
+
+            :returns: ``None`` when both paths are absent or acceptable;
+                      a ``FAILED`` :class:`UserActionResult` naming the
+                      offending path otherwise.
+        """
+        ssh_dir = "{}/.ssh".format(home)
+        keys_path = "{}/.ssh/authorized_keys".format(home)
+        allowed_owners = (str(uid), "0")
+        inspections = (
+            (ssh_dir, _STAT_DIRECTORY_TYPES, False),
+            (keys_path, _STAT_REGULAR_FILE_TYPES, True),
+        )
+
+        for path, allowed_types, single_link in inspections:
+            command = ["stat", "-c", "%F|%u|%h", path]
+            run_result = self._runner.run(
+                command, elevated=self._config.elevated,
+            )
+            if run_result.timed_out or run_result.exit_code < 0:
+                # The inspection itself did not run; do not write blind.
+                unverified = UserActionResult(
+                    status=ActionStatus.FAILED,
+                    username=username,
+                    exit_code=run_result.exit_code,
+                    stdout=run_result.stdout,
+                    stderr=run_result.stderr,
+                    command=list(command),
+                )
+                return unverified
+            if run_result.exit_code != 0:
+                # stat reports an absent path with a non-zero exit.
+                continue
+            fields = run_result.stdout.strip().split("|")
+            if len(fields) < 3:
+                continue
+
+            file_type = fields[0]
+            owner_text = fields[1]
+            links_text = fields[2]
+            problem: Optional[str] = None
+            if file_type not in allowed_types:
+                problem = "is a {}".format(file_type)
+            elif owner_text not in allowed_owners:
+                problem = "is owned by uid {}".format(owner_text)
+            elif single_link and links_text != "1":
+                problem = "has {} hard links".format(links_text)
+
+            if problem is not None:
+                err_msg = "Refusing to manage authorized_keys for '{}': '{}' {}.".format(
+                    username, path, problem,
+                )
+                refused = UserActionResult(
+                    status=ActionStatus.FAILED,
+                    username=username,
+                    exit_code=run_result.exit_code,
+                    stdout=run_result.stdout,
+                    stderr=err_msg,
+                    command=list(command),
+                )
+                return refused
+
+        return None
 
     def _read_authorized_keys(self, *, home: str) -> list[str]:
         """
             Read ``<home>/.ssh/authorized_keys`` into a list of lines.
             Returns an empty list when the file is absent.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; rewriting
+                                   the file from an empty list would
+                                   drop every existing key.
         """
         path = "{}/.ssh/authorized_keys".format(home)
-        run_result = self._runner.run(
-            ["cat", path], elevated=self._config.elevated
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
         )
-        if run_result.exit_code != 0:
+        if content is None:
             return []
-        raw_lines = run_result.stdout.splitlines()
+        raw_lines = content.splitlines()
         trimmed: list[str] = []
         for raw in raw_lines:
             line = raw.strip()
@@ -711,23 +836,40 @@ class UserManager(BaseFeatureManager):
         username: str,
         home: str,
         keys: list[str],
+        uid: int,
+        gid: int,
     ) -> UserActionResult:
         """
             Replace the ``authorized_keys`` file with ``keys``.  Ensures the
             ``.ssh`` directory exists with conservative permissions.
+
+            Every step runs AS THE ACCOUNT OWNER through
+            ``sudo -n -u <username> --`` (on top of the configured
+            elevation), so the home directory's owner cannot redirect a
+            write to a file they could not write themselves (MYT-023 /
+            D38).  The files are created by the owner, so they carry
+            the owner's uid and primary gid without a ``chown``; a
+            ``.ssh`` or ``authorized_keys`` that belongs to root (which
+            the owner cannot write) makes the verb FAILED.  The key file
+            is replaced atomically (temporary file in ``.ssh`` + ``mv``).
+
+            :param username: Login name; the account the writes run as.
+            :param home: The user's home directory.
+            :param keys: The complete list of key lines to write.
+            :param uid: The user's numeric id (unused; kept for callers).
+            :param gid: The user's primary group id (unused; kept for
+                        callers).
         """
         commands: list[tuple[list[str], Optional[str]]] = []
         ssh_dir = "{}/.ssh".format(home)
         keys_path = "{}/.ssh/authorized_keys".format(home)
         body = "\n".join(keys) + "\n"
-        owner_spec = "{}:{}".format(username, username)
+        as_user = [_SUDO, "-n", "-u", username, "--"]
 
-        commands.append((["mkdir", "-p", ssh_dir], None))
-        commands.append((["chmod", "0700", ssh_dir], None))
-        commands.append((["chown", owner_spec, ssh_dir], None))
-        commands.append((["tee", keys_path], body))
-        commands.append((["chmod", "0600", keys_path], None))
-        commands.append((["chown", owner_spec, keys_path], None))
+        commands.append((as_user + ["mkdir", "-p", ssh_dir], None))
+        commands.append((as_user + ["chmod", "0700", ssh_dir], None))
+        commands.append((as_user + atomic_write_command(path=keys_path), body))
+        commands.append((as_user + ["chmod", "0600", keys_path], None))
 
         if self._config.dry_run:
             dry = UserActionResult(

@@ -3,6 +3,8 @@
 # AuditManager wraps auditctl, ausearch, and aureport through the
 # ICommandRunner abstraction.
 
+import shlex
+
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -11,7 +13,17 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
+
+
+# auditctl flag that deletes a rule added with the keyed flag.
+_AUDIT_DELETE_FLAGS = {
+    "-a": "-d",
+    "-A": "-d",
+    "-w": "-W",
+}
 
 
 # Backwards-compatible alias; older callers import AuditActionStatus.
@@ -76,17 +88,25 @@ class AuditManager(BaseFeatureManager):
         """
             Add a single audit rule at runtime via ``auditctl``.
         """
-        command = ["auditctl"] + rule.split()
+        command = ["auditctl"] + shlex.split(rule)
         return self._dispatch(command=command, detail=rule, operation="add_rule")
 
     def delete_rule(self, rule: str) -> AuditActionResult:
         """
-            Delete a single audit rule at runtime via ``auditctl -d <rule>``.
+            Delete a single audit rule at runtime.
+
+            ``rule`` is given in the form it was added with; its leading
+            action flag is swapped for the matching delete flag:
+            ``-a`` / ``-A`` (append / prepend a syscall rule) become
+            ``-d`` and ``-w`` (file watch) becomes ``-W``.  A rule that
+            already starts with ``-d`` or ``-W`` is passed through.
         """
-        tokens = rule.split()
+        tokens = shlex.split(rule)
         command = ["auditctl"] + tokens
-        if len(tokens) > 0 and tokens[0] == "-a":
-            command[1] = "-d"
+        if len(tokens) > 0:
+            delete_flag = _AUDIT_DELETE_FLAGS.get(tokens[0])
+            if delete_flag is not None:
+                command[1] = delete_flag
         return self._dispatch(command=command, detail=rule, operation="delete_rule")
 
     def write_rules_file(
@@ -105,7 +125,7 @@ class AuditManager(BaseFeatureManager):
                 status=AuditActionStatus.SKIPPED, detail=path,
             )
         return self._dispatch(
-            command=["tee", path],
+            command=atomic_write_command(path=path),
             detail=path,
             stdin=content,
             operation="write_rules_file",
@@ -151,8 +171,15 @@ class AuditManager(BaseFeatureManager):
     def _read(self, *, path: str) -> str:
         """
             Read a file via ``cat`` returning empty on missing.
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content

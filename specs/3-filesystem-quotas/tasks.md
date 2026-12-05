@@ -83,7 +83,7 @@ implementation.
 ## Grace Periods
 
 - [ ] 19. Implement `get_grace_period(mount, target)` —
-  `repquota -t` / `xfs_quota timer` parsed into `GracePeriod`
+  `repquota -t` / `xfs_quota state -u|-g|-p` parsed into `GracePeriod`
   - _Requirements: 7.3_
 
 - [ ] 20. Implement `set_grace_period(mount, target,

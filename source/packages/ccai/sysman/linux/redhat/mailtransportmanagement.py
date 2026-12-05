@@ -16,6 +16,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    atomic_write_command,
 )
 
 
@@ -30,7 +31,6 @@ MailActionStatus = ActionStatus
 
 
 _CAT = "cat"
-_TEE = "tee"
 _RM = "rm"
 _STAT = "stat"
 _POSTCONF = "postconf"
@@ -524,7 +524,7 @@ class MailTransportManager(BaseFeatureManager):
                       the result is set to ``name``.
         """
         path = self._map_path(name=name)
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         existing = self._read_file(path=path)
         if existing is not None and existing == content:
@@ -701,7 +701,7 @@ class MailTransportManager(BaseFeatureManager):
             :returns: The :class:`MailActionResult`.
         """
         path = self._typed_config().aliases_path
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
         existing_text = self._read_file(path=path)
         if existing_text is None:
             existing_text = ""
@@ -768,7 +768,7 @@ class MailTransportManager(BaseFeatureManager):
             :returns: The :class:`MailActionResult`.
         """
         path = self._typed_config().aliases_path
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
         existing_text = self._read_file(path=path)
         if existing_text is None:
             skipped = MailActionResult(

@@ -5,12 +5,15 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.configurationmanagement import (
     ConfigActionStatus,
     ConfigTemplateError,
     ConfigValidatorNotRegisteredError,
     ConfigurationManager,
     ConfigurationManagerConfig,
+    _apply_ini_key,
+    _remove_ini_key,
 )
 from ccai.sysman.linux.redhat.runners.models import RunResult
 
@@ -68,7 +71,7 @@ def test_write_skipped_when_content_matches():
     cm = ConfigurationManager(runner, ConfigurationManagerConfig())
     result = cm.write("/etc/app.conf", "hello\n")
     testbase.assert_equal(result.status, ConfigActionStatus.SKIPPED)
-    write_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    write_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(write_calls, [])
     return
 
@@ -84,9 +87,9 @@ def test_write_dispatches_tee_with_stdin():
     cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
     result = cm.write("/etc/app.conf", "new content\n")
     testbase.assert_equal(result.status, ConfigActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_equal(tee_calls[0]["args"], ["tee", "/etc/app.conf"])
+    testbase.assert_equal(tee_calls[0]["args"], atomic_write_command(path="/etc/app.conf"))
     testbase.assert_equal(tee_calls[0]["stdin"], "new content\n")
     testbase.assert_true(tee_calls[0]["elevated"])
     return
@@ -105,7 +108,7 @@ def test_write_dry_run_produces_diff():
     testbase.assert_equal(result.status, ConfigActionStatus.DRY_RUN)
     testbase.assert_true("-old" in result.diff)
     testbase.assert_true("+new" in result.diff)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls, [])
     return
 
@@ -124,7 +127,7 @@ def test_write_template_renders_and_writes():
         "hello $NAME\n",
         {"NAME": "world"},
     )
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(tee_calls[0]["stdin"], "hello world\n")
     return
 
@@ -267,7 +270,7 @@ def test_set_ini_key_writes_when_changed():
     cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
     result = cm.set_ini_key("/etc/app.ini", "core", "key", "newvalue")
     testbase.assert_equal(result.status, ConfigActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_true("newvalue" in tee_calls[0]["stdin"])
     return
@@ -300,7 +303,182 @@ def test_remove_ini_key_removes_existing_key():
     cm = ConfigurationManager(runner, ConfigurationManagerConfig())
     result = cm.remove_ini_key("/etc/app.ini", "core", "key")
     testbase.assert_equal(result.status, ConfigActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_false("key=value" in tee_calls[0]["stdin"])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-240: mode / ownership are applied before the content and checked
+# ----------------------------------------------------------------------
+
+
+def test_write_new_file_is_created_with_mode_before_content():
+    """
+        A new file that is to be 0600 is created empty with that mode
+        before the content is written, so the content never sits under
+        the default umask.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/app.secret")] = RunResult(
+        exit_code=1, stdout="", stderr="", command=["cat"],
+    )
+    cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
+    result = cm.write("/etc/app.secret", "token=abc\n", mode="0600")
+    testbase.assert_equal(result.status, ConfigActionStatus.SUCCESS)
+    argvs = [c["args"] for c in runner.calls]
+    create_index = argvs.index(
+        ["install", "-m", "0600", "/dev/null", "/etc/app.secret"]
+    )
+    tee_index = argvs.index(atomic_write_command(path="/etc/app.secret"))
+    testbase.assert_true(create_index < tee_index)
+    return
+
+
+def test_write_existing_file_is_restricted_before_content():
+    """
+        An existing file is chmod-ed before the new content is written.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/app.secret")] = RunResult(
+        exit_code=0, stdout="token=old\n", stderr="", command=["cat"],
+    )
+    cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
+    result = cm.write("/etc/app.secret", "token=abc\n", mode="0600")
+    testbase.assert_equal(result.status, ConfigActionStatus.SUCCESS)
+    argvs = [c["args"] for c in runner.calls]
+    chmod_index = argvs.index(["chmod", "0600", "/etc/app.secret"])
+    tee_index = argvs.index(atomic_write_command(path="/etc/app.secret"))
+    testbase.assert_true(chmod_index < tee_index)
+    return
+
+
+def test_write_failed_when_chmod_fails():
+    """
+        A chmod that fails is FAILED, and the content is not written
+        to a file that could not be restricted.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/app.secret")] = RunResult(
+        exit_code=0, stdout="token=old\n", stderr="", command=["cat"],
+    )
+    runner.results[("chmod", "0600", "/etc/app.secret")] = RunResult(
+        exit_code=1, stdout="", stderr="chmod: not permitted", command=["chmod"],
+    )
+    cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
+    result = cm.write("/etc/app.secret", "token=abc\n", mode="0600")
+    testbase.assert_equal(result.status, ConfigActionStatus.FAILED)
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
+    testbase.assert_equal(len(tee_calls), 0)
+    return
+
+
+def test_write_failed_when_chown_fails_on_unchanged_content():
+    """
+        When the content already matches, a failing chown is still
+        reported as FAILED rather than SKIPPED.
+    """
+    runner = _MockRunner()
+    runner.results[("cat", "/etc/app.conf")] = RunResult(
+        exit_code=0, stdout="same\n", stderr="", command=["cat"],
+    )
+    runner.results[("chown", "nosuchuser", "/etc/app.conf")] = RunResult(
+        exit_code=1, stdout="", stderr="chown: invalid user", command=["chown"],
+    )
+    cm = ConfigurationManager(runner, ConfigurationManagerConfig(elevated=True))
+    result = cm.write("/etc/app.conf", "same\n", owner="nosuchuser")
+    testbase.assert_equal(result.status, ConfigActionStatus.FAILED)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-467: INI edits are line-wise and keep everything they do not touch
+# ----------------------------------------------------------------------
+
+
+_UNIT_FILE = (
+    "# managed by ops\n"
+    "[Unit]\n"
+    "Description=App 100% ready\n"
+    "\n"
+    "[Service]\n"
+    "ExecStart=/usr/bin/app\n"
+    "Environment=A=1\n"
+    "Environment=B=2\n"
+    "\n"
+    "[Install]\n"
+    "WantedBy=multi-user.target\n"
+)
+
+
+def test_set_ini_key_preserves_case_comments_and_percent():
+    """
+        Changing one key keeps the comment, the case of every key, a
+        value holding ``%`` and repeated keys exactly as they were.
+    """
+    new_content = _apply_ini_key(
+        content=_UNIT_FILE, section="Service", key="ExecStart",
+        value="/usr/bin/app --fast",
+    )
+    expected = _UNIT_FILE.replace(
+        "ExecStart=/usr/bin/app\n", "ExecStart=/usr/bin/app --fast\n",
+    )
+    testbase.assert_equal(new_content, expected)
+    return
+
+
+def test_set_ini_key_adds_missing_key_inside_its_section():
+    """
+        A key that is not present is added at the end of its own
+        section, not at the end of the file.
+    """
+    new_content = _apply_ini_key(
+        content=_UNIT_FILE, section="Unit", key="After", value="network.target",
+    )
+    expected = _UNIT_FILE.replace(
+        "Description=App 100% ready\n",
+        "Description=App 100% ready\nAfter=network.target\n",
+    )
+    testbase.assert_equal(new_content, expected)
+    return
+
+
+def test_set_ini_key_adds_missing_section():
+    """
+        A section that is not present is appended with the key.
+    """
+    new_content = _apply_ini_key(
+        content="[a]\nx=1\n", section="b", key="y", value="2",
+    )
+    testbase.assert_equal(new_content, "[a]\nx=1\n\n[b]\ny=2\n")
+    return
+
+
+def test_set_ini_key_matches_key_case_sensitively():
+    """
+        ``execstart`` is not ``ExecStart``: the existing key is kept
+        and the new one is added.
+    """
+    new_content = _apply_ini_key(
+        content=_UNIT_FILE, section="Service", key="execstart", value="x",
+    )
+    testbase.assert_true("ExecStart=/usr/bin/app\n" in new_content)
+    testbase.assert_true("execstart=x\n" in new_content)
+    return
+
+
+def test_remove_ini_key_preserves_other_lines():
+    """
+        Removing a key removes its line(s) only.
+    """
+    new_content = _remove_ini_key(
+        content=_UNIT_FILE, section="Service", key="ExecStart",
+    )
+    expected = _UNIT_FILE.replace("ExecStart=/usr/bin/app\n", "")
+    testbase.assert_equal(new_content, expected)
+    unchanged = _remove_ini_key(
+        content=_UNIT_FILE, section="Install", key="ExecStart",
+    )
+    testbase.assert_equal(unchanged, _UNIT_FILE)
     return

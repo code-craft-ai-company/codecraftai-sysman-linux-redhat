@@ -6,6 +6,7 @@ from typing import Optional
 from ccai import testbase
 
 from ccai.sysman.linux.redhat.aspects.persistence import (
+    STDIN_FED_STDOUT_PLACEHOLDER,
     PersistenceAspect,
     PersistenceAspectConfig,
 )
@@ -148,4 +149,85 @@ def test_log_output_false_strips_stdout_stderr():
     entry_id = context.metadata["persistence.entry_id"]
     testbase.assert_equal(storage.updates[entry_id].stdout, "")
     testbase.assert_equal(storage.updates[entry_id].stderr, "")
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-281: secrets stay out of the command log
+# ----------------------------------------------------------------------
+
+
+def test_before_execute_redacts_secret_argv():
+    """
+        The argv is redacted before it is logged.
+    """
+    storage = _InMemoryStorage()
+    aspect = PersistenceAspect(PersistenceAspectConfig(storage_backend=storage))
+    context = ExecutionContext(
+        args=[
+            "subscription-manager", "register",
+            "--username", "alice", "--password", "s3cret",
+        ],
+        elevated=True,
+        cwd=None,
+        env=None,
+        timeout=None,
+        transport="local",
+        dry_run=False,
+    )
+    aspect.before_execute(context)
+    logged = storage.entries[0].command
+    testbase.assert_true("s3cret" not in logged)
+    testbase.assert_true("alice" in logged)
+    # The context handed on to the runner is untouched.
+    testbase.assert_true("s3cret" in context.args)
+    return
+
+
+def test_after_execute_drops_stdout_of_stdin_fed_command():
+    """
+        ``tee`` echoes its stdin: for a command that was fed a payload
+        on stdin the stdout is not copied into the log, while the
+        result returned to the caller is unchanged.
+    """
+    storage = _InMemoryStorage()
+    aspect = PersistenceAspect(PersistenceAspectConfig(storage_backend=storage))
+    context = ExecutionContext(
+        args=["tee", "/etc/twingate/connector.conf"],
+        elevated=True,
+        cwd=None,
+        env=None,
+        timeout=None,
+        transport="local",
+        dry_run=False,
+        has_stdin=True,
+    )
+    aspect.before_execute(context)
+    result = RunResult(
+        exit_code=0, stdout="access_token=abc\n", stderr="",
+        command=["tee", "/etc/twingate/connector.conf"],
+    )
+    returned = aspect.after_execute(context, result)
+    entry_id = context.metadata["persistence.entry_id"]
+    testbase.assert_equal(
+        storage.updates[entry_id].stdout, STDIN_FED_STDOUT_PLACEHOLDER,
+    )
+    testbase.assert_equal(returned.stdout, "access_token=abc\n")
+    return
+
+
+def test_after_execute_keeps_stdout_of_ordinary_command():
+    """
+        A command without a stdin payload is logged as before.
+    """
+    storage = _InMemoryStorage()
+    aspect = PersistenceAspect(PersistenceAspectConfig(storage_backend=storage))
+    context = _make_context()
+    aspect.before_execute(context)
+    result = RunResult(
+        exit_code=0, stdout="total 0\n", stderr="", command=["ls", "-l"],
+    )
+    aspect.after_execute(context, result)
+    entry_id = context.metadata["persistence.entry_id"]
+    testbase.assert_equal(storage.updates[entry_id].stdout, "total 0\n")
     return

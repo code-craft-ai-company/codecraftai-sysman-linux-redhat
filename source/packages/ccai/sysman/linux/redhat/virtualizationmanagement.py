@@ -7,14 +7,14 @@
 # Domains, virtual networks, storage pools, storage volumes, and
 # snapshots are all managed through ``virsh``.  Convenience VM
 # provisioning routes through ``virt-install``.  XML definitions for
-# domains, networks, and pools are written to a temporary path via
-# ``tee`` (through the runner) and removed in a ``finally`` block.
+# domains, networks, and pools are delivered to ``virsh <verb>
+# /dev/stdin`` on the command's stdin, so they reach the host the
+# runner executes on (local or remote) without a temporary file.
 #
 # All mutating operations honour ``dry_run`` and ``elevated`` from the
 # manager configuration.  Read operations never elevate.
 
 import os
-import tempfile
 
 from dataclasses import dataclass
 from typing import Optional
@@ -34,6 +34,9 @@ from ccai.sysman.linux.redhat.featurebase import (
 
 _VIRSH = "virsh"
 _VIRT_INSTALL = "virt-install"
+
+# Path that makes ``virsh <verb>`` read its XML from stdin.
+_VIRSH_STDIN_PATH = "/dev/stdin"
 
 _DEFAULT_CONNECTION_URI = "qemu:///system"
 
@@ -523,9 +526,8 @@ class VirtualizationManager(BaseFeatureManager):
         """
             Define a domain from XML content via ``virsh define``.
 
-            The XML is written to a host-side temporary file.  The
-            temp file is unlinked in a ``finally`` block whether the
-            ``virsh define`` call succeeded or failed.
+            The XML is delivered on stdin (``virsh define
+            /dev/stdin``); no temporary file is created.
 
             :param xml_content: The full domain XML.
 
@@ -693,8 +695,8 @@ class VirtualizationManager(BaseFeatureManager):
     def define_network(self, xml_content: str) -> VirtActionResult:
         """
             Define a virtual network from XML content via
-            ``virsh net-define``.  The XML temp file is cleaned up in
-            a ``finally`` block.
+            ``virsh net-define``.  The XML is delivered on stdin
+            (``virsh net-define /dev/stdin``).
 
             :param xml_content: The full network XML.
 
@@ -870,8 +872,8 @@ class VirtualizationManager(BaseFeatureManager):
     def define_pool(self, xml_content: str) -> VirtActionResult:
         """
             Define a storage pool from XML content via
-            ``virsh pool-define``.  The XML temp file is cleaned up in
-            a ``finally`` block.
+            ``virsh pool-define``.  The XML is delivered on stdin
+            (``virsh pool-define /dev/stdin``).
 
             :param xml_content: The full pool XML.
 
@@ -1397,48 +1399,31 @@ class VirtualizationManager(BaseFeatureManager):
         """
             Shared helper for ``virsh <verb> <path>`` flows.
 
-            Writes ``xml_content`` to a host-side ``NamedTemporaryFile``
-            and unlinks it in a ``finally`` block, regardless of the
-            ``virsh`` outcome.
+            The XML is delivered on the command's stdin
+            (``virsh <verb> /dev/stdin``) for every runner: the command
+            runs on the host the runner executes on, where a file
+            written on the controller would not exist (MYT-620 / D38).
+            No temporary file is created anywhere.
 
             :param xml_content: XML payload.
             :param verb: ``virsh`` verb (``"define"``, ``"net-define"``,
                          ``"pool-define"``).
             :param operation: Operation label for reporting.
         """
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w",
-            suffix=".xml",
-            delete=False,
-            encoding="utf-8",
+        command = self._virsh(args=[verb, _VIRSH_STDIN_PATH])
+        if self._config.dry_run:
+            rtnval = self._build_result(
+                status=VirtActionStatus.DRY_RUN,
+                command=command, name=None,
+            )
+            return rtnval
+        rtnval = self._dispatch(
+            command=command,
+            detail=None,
+            stdin=xml_content,
+            operation=operation,
+            name=None,
         )
-        tmp_path = tmp.name
-        try:
-            tmp.write(xml_content)
-            tmp.flush()
-            tmp.close()
-
-            command = self._virsh(args=[verb, tmp_path])
-
-            if self._config.dry_run:
-                rtnval = self._build_result(
-                    status=VirtActionStatus.DRY_RUN,
-                    command=command, name=None,
-                )
-            else:
-                rtnval = self._dispatch_virt(
-                    command=command, name=None, operation=operation,
-                )
-        finally:
-            try:
-                os.unlink(tmp_path)
-            except FileNotFoundError:
-                # The temporary XML file is already gone, so there is nothing left to clean up.
-                pass
-            except OSError:
-                # Best-effort cleanup; a failure to unlink the temporary XML file must not mask
-                # the virsh result or the original error.
-                pass
         return rtnval
 
     def _dispatch_virt(

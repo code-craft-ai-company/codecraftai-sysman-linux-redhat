@@ -42,8 +42,8 @@ items (`[ ]`) identify remaining work.
   `PackageQueryError`
 
 - [x] 12. Implement `install_local(filepath)` — raises
-  `PackageFileNotFoundError` when file absent; otherwise `dnf install
-  -y <filepath>`
+  `PackageFileNotFoundError` when `test -f` (through the runner, on the
+  target) reports the file absent; otherwise `dnf install -y <filepath>`
 
 - [x] 13. Implement `hold(name)` / `release_hold(name)` via
   `dnf versionlock add/delete`; idempotent via `_is_held` check

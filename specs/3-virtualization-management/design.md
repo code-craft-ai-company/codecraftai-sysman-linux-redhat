@@ -168,10 +168,9 @@ class SnapshotInfo:
 
 ### `define_domain(xml_content)`
 
-1. Write `xml_content` to a `tempfile.NamedTemporaryFile(suffix=".xml")`.
-2. Dispatch `virsh define <path>` through runner.
-3. Always unlink the temp file in a `finally` block
-   (`Path.unlink(missing_ok=True)`).
+1. Dispatch `virsh define /dev/stdin` through the runner with
+   `stdin=xml_content` (every runner; no temporary file).  The same
+   applies to `net-define` and `pool-define`.
 
 ### `create_volume(pool, name, size, format_="qcow2")`
 
@@ -195,8 +194,9 @@ Read-only queries (`list_*`, `query_*`, `dumpxml`) run freely.
 
 1. **Idempotency.** Every lifecycle transition returns SKIPPED when
    the resource is already in the requested state.
-2. **Temp XML cleanup.** `define_domain` / `define_network` always
-   delete the temporary XML file, even on failure.
+2. **XML on stdin.** `define_domain` / `define_network` /
+   `define_pool` deliver the XML on stdin (`/dev/stdin`); no
+   temporary file is created on the controller or the target.
 3. **URI override.** `config.uri == ""` suppresses `--connect` so
    callers can rely on default libvirt URI resolution.
 

@@ -174,9 +174,17 @@ class DnsBackendMismatchError(SemanticError):
    `{bind_conf_dropin_dir}/{entry.name}.conf` via `cat`.
 3. Render the canonical `zone "<name>" { type <type>; file
    "<file_path>"; };` block.
-4. If content matches → SKIPPED.
+4. If content matches AND `bind_named_conf_path` holds
+   `include "<drop-in>";` → SKIPPED.  If content matches but the
+   include is missing, the include is repaired (steps 7-8) without
+   rewriting the drop-in.
 5. Dry-run: DRY_RUN.
-6. Write via `tee`; call `reload()` at the end.
+6. `mkdir -p` the drop-in directory; write the drop-in (atomic write,
+   see the package's write helper).
+7. Add `include "<drop-in>";` to `bind_named_conf_path` when missing;
+   FAILED `named_conf_missing` when named.conf is absent.
+8. Call `reload()`; for master/slave zones confirm with
+   `rndc zonestatus <name>` (FAILED `zone_not_served` otherwise).
 
 ### `add_forward_zone(name, forwarders)`  (Unbound)
 

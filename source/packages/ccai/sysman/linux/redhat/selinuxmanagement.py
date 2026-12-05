@@ -53,10 +53,18 @@ class SELinuxBoolean:
 class SELinuxPortRule:
     """
         An SELinux port-type association.
+
+        :param port: The port, or the first port of a range.
+        :param protocol: ``tcp`` / ``udp`` / ...
+        :param type: The SELinux port type.
+        :param port_end: The last port when the association covers a
+                         range (``1024-32767``); ``None`` for a single
+                         port.
     """
     port: int
     protocol: str
     type: str
+    port_end: Optional[int] = None
 
 
 @dataclass
@@ -159,13 +167,20 @@ class SELinuxManager(BaseFeatureManager):
     ) -> SELinuxActionResult:
         """
             Toggle a policy boolean via ``setsebool``.
+
+            ``getsebool`` reports the runtime value only, so the
+            already-matches shortcut is taken only for a runtime
+            (non-persistent) change.  With ``persistent=True``
+            ``setsebool -P`` is always run: a boolean that was switched
+            at runtime only would otherwise never be made persistent.
         """
-        current = self.get_boolean(name)
-        if current == value:
-            return SELinuxActionResult(
-                status=SELinuxActionStatus.SKIPPED,
-                detail=name,
-            )
+        if not persistent:
+            current = self.get_boolean(name)
+            if current == value:
+                return SELinuxActionResult(
+                    status=SELinuxActionStatus.SKIPPED,
+                    detail=name,
+                )
         command = ["setsebool"]
         if persistent:
             command.append("-P")
@@ -238,7 +253,8 @@ class SELinuxManager(BaseFeatureManager):
         command = ["semanage", "port", "-l"]
         if local_only:
             command.append("-C")
-        run_result = self._runner.run(command, elevated=False)
+        # semanage needs root to read the policy store.
+        run_result = self._runner.run(command, elevated=self._config.elevated)
         if run_result.exit_code != 0:
             return []
         rules: list[SELinuxPortRule] = []
@@ -250,19 +266,27 @@ class SELinuxManager(BaseFeatureManager):
             if not header_skipped:
                 header_skipped = True
                 continue
-            tokens = line.split()
+            # "<type>  <proto>  80, 81, 443, 1024-32767": the port
+            # list is separated with ", ", so it is the whole of the
+            # third field.
+            tokens = line.split(None, 2)
             if len(tokens) < 3:
                 continue
             port_tokens = tokens[2].split(",")
             for pt in port_tokens:
                 pt = pt.strip()
-                if "-" in pt:
+                if len(pt) == 0:
                     continue
+                first_text, dash, last_text = pt.partition("-")
                 try:
-                    port = int(pt)
+                    port = int(first_text)
+                    port_end: Optional[int] = None
+                    if len(dash) > 0:
+                        port_end = int(last_text)
                 except ValueError:
                     continue
                 rules.append(SELinuxPortRule(
                     port=port, protocol=tokens[1], type=tokens[0],
+                    port_end=port_end,
                 ))
         return rules

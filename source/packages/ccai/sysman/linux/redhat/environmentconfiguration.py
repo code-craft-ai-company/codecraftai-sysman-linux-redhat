@@ -13,6 +13,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     BaseFeatureManager,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.base import ICommandRunner
 
@@ -222,11 +224,18 @@ class EnvironmentConfigurator(BaseFeatureManager):
     def _read(self, *, path: str, elevated: bool) -> str:
         """
             Read a file via ``cat`` and return its contents (or empty).
+
+            :raises FileReadError: When the read fails for a reason other
+                                   than the file being absent; the caller
+                                   must not rewrite the file from an
+                                   empty baseline.
         """
-        run_result = self._runner.run(["cat", path], elevated=elevated)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=elevated,
+        )
+        if content is None:
             return ""
-        return run_result.stdout
+        return content
 
     def _write(
         self,
@@ -237,7 +246,7 @@ class EnvironmentConfigurator(BaseFeatureManager):
         value: Optional[str],
     ) -> EnvActionResult:
         """
-            Write a file via ``tee`` with content on stdin.
+            Write a file via :func:`atomic_write_command` (temp file + ``mv``) with content on stdin.
         """
         if self._config.dry_run:
             return EnvActionResult(
@@ -245,7 +254,7 @@ class EnvironmentConfigurator(BaseFeatureManager):
                 path=path, name=name, value=value,
             )
         run_result = self._runner.run(
-            ["tee", path],
+            atomic_write_command(path=path),
             elevated=self._config.elevated,
             stdin=content,
         )

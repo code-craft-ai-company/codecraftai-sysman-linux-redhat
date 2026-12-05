@@ -18,6 +18,8 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    read_file_checked,
+    atomic_write_command,
 )
 
 
@@ -25,7 +27,6 @@ PtpActionStatus = ActionStatus
 
 
 _CAT = "cat"
-_TEE = "tee"
 _PMC = "pmc"
 
 _DEFAULT_PTP4L_CONF = "/etc/linuxptp/ptp4l.conf"
@@ -220,7 +221,7 @@ class PrecisionTimeManager(BaseFeatureManager):
         """
         action_detail = "set_directive:[{}]{}={}".format(section, key, value)
         path = self._config.ptp4l_conf
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         if self._config.dry_run:
             dry = PtpActionResult(
@@ -269,7 +270,7 @@ class PrecisionTimeManager(BaseFeatureManager):
         """
         action_detail = "remove_directive:[{}]{}".format(section, key)
         path = self._config.ptp4l_conf
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         if self._config.dry_run:
             dry = PtpActionResult(
@@ -380,7 +381,7 @@ class PrecisionTimeManager(BaseFeatureManager):
         """
         action_detail = "set_interfaces:{}".format(",".join(interfaces))
         path = self._config.ptp4l_conf
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         if self._config.dry_run:
             dry = PtpActionResult(
@@ -722,21 +723,28 @@ class PrecisionTimeManager(BaseFeatureManager):
 
             :param path: Absolute path.
 
-            :returns: File contents on success; empty string otherwise.
+            :returns: File contents on success; an empty string when
+                      the file is absent.
+
+            :raises FileReadError: When the read fails for any reason
+                                   other than the file being absent; the
+                                   caller must not rewrite the file from
+                                   an empty baseline.
         """
-        command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
-        if run_result.exit_code != 0:
+        content = read_file_checked(
+            runner=self._runner, path=path, elevated=self._config.elevated,
+        )
+        if content is None:
             rtnval = ""
             return rtnval
-        rtnval = run_result.stdout
+        rtnval = content
         return rtnval
 
     def _write_config(
         self, *, path: str, content: str, detail: str,
     ) -> PtpActionResult:
         """
-            Write ``content`` to ``path`` via ``tee``.
+            Write ``content`` to ``path`` via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param path: Absolute path.
             :param content: New file body.
@@ -744,7 +752,7 @@ class PrecisionTimeManager(BaseFeatureManager):
 
             :returns: The :class:`PtpActionResult`.
         """
-        command = [_TEE, path]
+        command = atomic_write_command(path=path)
         run_result = self._runner.run(
             list(command),
             elevated=self._config.elevated,
@@ -795,7 +803,7 @@ class PrecisionTimeManager(BaseFeatureManager):
         """
         action_detail = "set_options:{}={}".format(service_label, value)
         restart_notice = "{}.service restart required".format(service_label)
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         if self._config.dry_run:
             dry = PtpActionResult(

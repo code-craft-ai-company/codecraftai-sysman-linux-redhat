@@ -7,7 +7,6 @@
 import os
 
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Optional
 
 from ccai.sysman.linux.redhat.featurebase import (
@@ -133,6 +132,29 @@ class PackageFileNotFoundError(Exception):
         err_msg = os.linesep.join(err_msg_lines)
         super().__init__(err_msg)
         return
+
+
+def _versionlock_entry_name(*, entry: str) -> str:
+    """
+        Return the package name of one ``dnf versionlock list`` entry.
+
+        Entries are NEVRA patterns, ``<name>-[<epoch>:]<version>-
+        <release>.<arch>`` (for example ``python3-libs-0:3.9.18-3.el9.*``):
+        the name is everything before the last two ``-`` separated
+        fields, so ``python3`` is not mistaken for ``python3-libs``.
+        An entry with fewer fields is returned whole.
+
+        :param entry: One stripped line of the versionlock listing.
+
+        :returns: The package name the entry locks.
+    """
+    cleaned = entry.strip()
+    pieces = cleaned.rsplit("-", 2)
+    if len(pieces) == 3 and len(pieces[0]) > 0:
+        rtnval = pieces[0]
+        return rtnval
+    rtnval = cleaned
+    return rtnval
 
 
 _DNF = "dnf"
@@ -302,12 +324,21 @@ class PackageManager(BaseFeatureManager):
 
     def install_local(self, filepath: str) -> PackageActionResult:
         """
-            Install a package from a local RPM file path.
+            Install a package from an RPM file path on the target.
 
-            :raises PackageFileNotFoundError: When the file does not exist.
+            The file must exist where the command runs, so it is probed
+            through the runner (``test -f``) for every runner, local or
+            remote (MYT-471 / D38).  A probe that exits 1 (absent)
+            raises; any other non-zero outcome leaves the decision to
+            ``dnf``.
+
+            :raises PackageFileNotFoundError: When the file does not
+                                              exist on the target.
         """
-        path = Path(filepath)
-        if not path.exists():
+        probe_result = self._runner.run(
+            ["test", "-f", filepath], elevated=self._config.elevated,
+        )
+        if probe_result.exit_code == 1:
             raise PackageFileNotFoundError(filepath=filepath)
 
         command = [_DNF, "install", "-y", filepath]
@@ -433,7 +464,7 @@ class PackageManager(BaseFeatureManager):
             line = raw_line.strip()
             if len(line) == 0:
                 continue
-            if line.startswith(name):
+            if _versionlock_entry_name(entry=line) == name:
                 return True
         return False
 

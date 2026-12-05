@@ -491,6 +491,30 @@ The `RetryAspect` is special: it wraps the entire execution including other aspe
 
 ---
 
+## File Writes Through the Runner (atomic replacement)
+
+Every full-file write a feature manager performs through the runner uses
+`ccai.sysman.linux.redhat.featurebase.atomic_write_command(path=...)` with the new
+content on the command's stdin (MYT-106).  The argv is
+`["sh", "-c", ATOMIC_WRITE_SCRIPT, "ccai-atomic-write", <path>]`; the script:
+
+1. resolves `<path>` when it is a symbolic link (the file it points at is replaced) and
+   refuses a directory;
+2. writes stdin to `mktemp "<dir>/.<name>.ccai-XXXXXX"` — a dot-file in the SAME
+   directory, so drop-in directories do not read it and the rename is atomic;
+3. gives the temporary file the mode, owner and (when SELinux is enabled) the context
+   of the file it replaces (`chmod/chown/chcon --reference`), or the umask-derived mode
+   for a new file;
+4. renames it over `<path>` with `mv -f`; on any failure the temporary file is removed
+   and the original file is untouched.  Nothing is echoed to stdout.
+
+Readers therefore see the old or the new file, never a truncated or partial one.
+Wherever a feature spec in this package says a file is written "via `tee <path>`",
+this atomic write is what is dispatched (same stdin content, same elevation).
+`authorized_keys` is written the same way, behind `sudo -n -u <user> --` (MYT-023).
+
+---
+
 ## Error Handling
 
 ### SSH Error Classification

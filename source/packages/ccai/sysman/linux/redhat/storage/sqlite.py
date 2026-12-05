@@ -3,6 +3,7 @@
 # SQLite-backed implementation of ICommandStorage.
 
 import json
+import os
 import sqlite3
 import threading
 import time
@@ -34,6 +35,14 @@ CREATE TABLE IF NOT EXISTS command_log (
 """
 
 
+# Permission bits for a command-log database this backend creates.
+_LOG_FILE_MODE = 0o600
+
+# sqlite3 database names that do not denote a plain file on disk.
+_SQLITE_MEMORY_NAME = ":memory:"
+_SQLITE_URI_PREFIX = "file:"
+
+
 class SQLiteStorage:
     """
         SQLite-based command log storage.  A single connection is held per
@@ -47,11 +56,37 @@ class SQLiteStorage:
         """
         self._database_path: str = database_path
         self._connection_lock: threading.Lock = threading.Lock()
+        self._ensure_private_file()
         self._connection: sqlite3.Connection = sqlite3.connect(
             database_path,
             check_same_thread=False,
         )
         self._initialize_schema()
+        return
+
+    def _ensure_private_file(self) -> None:
+        """
+            Create the database file readable by its owner only before
+            sqlite3 opens it; sqlite3 would create it under the default
+            umask.  The command log can hold command lines and output.
+            In-memory and URI database names, and files that already
+            exist, are left alone.
+        """
+        database_path = self._database_path
+        if len(database_path) == 0:
+            return
+        if database_path == _SQLITE_MEMORY_NAME:
+            return
+        if database_path.startswith(_SQLITE_URI_PREFIX):
+            return
+        if os.path.exists(database_path):
+            return
+        descriptor = os.open(
+            database_path,
+            os.O_WRONLY | os.O_CREAT,
+            _LOG_FILE_MODE,
+        )
+        os.close(descriptor)
         return
 
     @property

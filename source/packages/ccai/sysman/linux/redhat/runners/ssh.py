@@ -195,6 +195,7 @@ class SSHCommandRunner:
             timeout=timeout,
             transport="ssh",
             dry_run=self._config.dry_run,
+            has_stdin=stdin is not None,
         )
 
         self._apply_before_aspects(context=context)

@@ -58,9 +58,9 @@ reboots.
 #### Acceptance Criteria
 
 1. WHEN the coordinator defines a domain from XML content THE
-   SYSTEM SHALL write the XML to a temporary path, invoke `virsh
-   define <path>`, and remove the temporary file on completion
-   (success or failure).
+   SYSTEM SHALL invoke `virsh define /dev/stdin` with the XML on the
+   command's stdin, for every runner (no temporary file: a file
+   written on the controller would not exist on a remote target).
 2. WHEN the coordinator undefines a domain THE SYSTEM SHALL invoke
    `virsh undefine <name> [--remove-all-storage] [--nvram]`;
    SKIPPED when not defined.
@@ -99,9 +99,9 @@ start, stop, and autostart libvirt virtual networks.
 1. WHEN the coordinator lists networks THE SYSTEM SHALL invoke
    `virsh net-list --all --name` and return `list[NetworkInfo]`.
 2. WHEN the coordinator defines a network from XML THE SYSTEM SHALL
-   write the XML to a temp file and invoke `virsh net-define
-   <path>`; idempotent via XML content compare when the network
-   already exists.
+   invoke `virsh net-define /dev/stdin` with the XML on stdin;
+   idempotent via XML content compare when the network already
+   exists.
 3. WHEN the coordinator starts / stops / autostarts a network THE
    SYSTEM SHALL invoke `virsh net-start|net-destroy|net-autostart
    <name>` with SKIPPED semantics.

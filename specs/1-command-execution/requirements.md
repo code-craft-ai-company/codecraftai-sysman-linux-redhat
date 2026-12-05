@@ -5,8 +5,8 @@
 The command execution feature provides the `codecraftai-sysman-linux-redhat` package with
 the ability to run arbitrary shell commands on a Red Hat Linux system as part of a
 maintenance workflow.  It covers one-shot command execution, ordered sequences of commands
-with configurable failure handling, and interactive shell script execution via a temporary
-script file.
+with configurable failure handling, and shell script execution by feeding the script to
+`bash -s` on stdin.
 
 A maintenance coordinator drives all operations by calling into this feature's public
 interfaces.  The feature does not decide *which* commands to run — it provides the
@@ -76,16 +76,16 @@ that require shell features such as variable substitution, pipes, and conditiona
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator provides a shell script string THE SYSTEM SHALL write the script
-   to a temporary file, mark it executable, and invoke it via the command runner using
-   `bash <tmpfile>`.
+1. WHEN the coordinator provides a shell script string THE SYSTEM SHALL invoke
+   `bash -s` via the command runner with the script on stdin, so the script runs on the
+   host the runner executes on (local or remote) and no temporary file is written.
 2. WHEN the script exits with code 0 THE SYSTEM SHALL return a `CommandResult` with
    `success=True`, stdout, stderr, and exit code 0.
 3. WHEN the script exits with a non-zero code THE SYSTEM SHALL return a `CommandResult`
    with `success=False`, stdout, stderr, and the actual exit code.
-4. WHEN the script execution completes (success or failure) THE SYSTEM SHALL delete the
-   temporary script file.
-5. WHEN `elevated=True` is requested THE SYSTEM SHALL invoke `bash <tmpfile>` with
+4. WHEN the script execution completes (success or failure) THE SYSTEM SHALL leave no
+   file behind on the controller or the target.
+5. WHEN `elevated=True` is requested THE SYSTEM SHALL invoke `bash -s` with
    `elevated=True` passed to the command runner.
 6. WHEN dry-run mode is active THE SYSTEM SHALL NOT write any file and SHALL return a
    `CommandResult` with `success=True`, empty stdout, empty stderr, exit code 0, and
@@ -106,9 +106,10 @@ correctly against an expected filesystem location.
    path.
 2. WHEN no `working_dir` is provided THE SYSTEM SHALL not specify a working directory and
    allow the command runner to use its default.
-3. WHEN the specified `working_dir` does not exist THE SYSTEM SHALL return a
-   `CommandResult` with `success=False` and an error message in `stderr` without invoking
-   the command runner.
+3. WHEN the specified `working_dir` does not exist on the target (checked with
+   `test -d <dir>` through the command runner) THE SYSTEM SHALL return a
+   `CommandResult` with `success=False` and an error message in `stderr` without
+   dispatching the command.
 
 ---
 
@@ -120,12 +121,14 @@ expected by the task being performed.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator provides an `env` mapping THE SYSTEM SHALL merge it with the
-   process environment and pass the merged environment to the command runner.
+1. WHEN the coordinator provides an `env` mapping THE SYSTEM SHALL pass only that mapping
+   to the command runner (never the controller's process environment); a local runner
+   merges it with its own process environment, a remote runner exports only it.
 2. WHEN the coordinator does not provide `env` THE SYSTEM SHALL pass no extra environment
    variables and allow the command runner to use its default environment.
-3. WHEN a key in the `env` mapping conflicts with an existing environment variable THE
-   SYSTEM SHALL use the value from the provided `env` mapping (caller wins).
+3. WHEN a key in the `env` mapping conflicts with an existing environment variable of the
+   runner's process THE SYSTEM SHALL use the value from the provided `env` mapping
+   (caller wins; performed by the runner).
 
 ---
 

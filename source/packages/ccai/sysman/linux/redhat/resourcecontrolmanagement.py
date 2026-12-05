@@ -28,6 +28,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     ActionStatus,
     FeatureActionResult,
     FeatureConfig,
+    atomic_write_command,
 )
 from ccai.sysman.linux.redhat.runners.base import ICommandRunner
 
@@ -41,7 +42,6 @@ _SYSTEMD_RUN = "systemd-run"
 _SYSTEMD_CGLS = "systemd-cgls"
 _SYSTEMD_CGTOP = "systemd-cgtop"
 _CAT = "cat"
-_TEE = "tee"
 _RM = "rm"
 _MKDIR = "mkdir"
 
@@ -546,7 +546,7 @@ class ResourceControlManager:
             properties=properties,
         )
 
-        write_command = [_TEE, dropin_path]
+        write_command = atomic_write_command(path=dropin_path)
 
         if len(changed_keys) == 0:
             skipped_result = self._wrap(
@@ -652,7 +652,7 @@ class ResourceControlManager:
                 status=ResourceActionStatus.SKIPPED,
                 unit=unit,
                 detail="directive {} not present".format(key),
-                command=[_TEE, dropin_path],
+                command=atomic_write_command(path=dropin_path),
             )
             return skipped_result
 
@@ -661,7 +661,7 @@ class ResourceControlManager:
         if is_now_empty:
             mutating_command: list[str] = [_RM, "-f", dropin_path]
         else:
-            mutating_command = [_TEE, dropin_path]
+            mutating_command = atomic_write_command(path=dropin_path)
 
         if self._config.dry_run:
             dry_result = self._wrap(
@@ -757,7 +757,7 @@ class ResourceControlManager:
             self._config.systemd_etc_dir.rstrip("/"), slice_unit,
         )
         rendered_body = _render_slice_unit_body(spec=spec)
-        write_command = [_TEE, slice_path]
+        write_command = atomic_write_command(path=slice_path)
 
         existing_body = self._read_file(path=slice_path)
         if existing_body is not None and existing_body == rendered_body:
@@ -1070,7 +1070,7 @@ class ResourceControlManager:
     ) -> Optional[ResourceActionResult]:
         """
             Ensure the parent directory exists, then write
-            ``content`` to ``path`` via ``tee``.
+            ``content`` to ``path`` via :func:`atomic_write_command` (temp file + ``mv``).
 
             :param path: Absolute target path.
             :param content: Body to write.
@@ -1095,7 +1095,7 @@ class ResourceControlManager:
             )
             return failed
 
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
         write_run = self._runner.run(
             list(write_command),
             elevated=self._config.elevated,

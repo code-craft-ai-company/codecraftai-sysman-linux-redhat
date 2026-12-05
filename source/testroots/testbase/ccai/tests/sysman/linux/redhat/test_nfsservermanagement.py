@@ -11,6 +11,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import atomic_write_command, is_atomic_write_command
 from ccai.sysman.linux.redhat.nfsservermanagement import (
     ClientSpec,
     ExportEntry,
@@ -259,8 +260,8 @@ def test_add_export_writes_dropin_and_reloads():
     tee_calls = [
         call for call in runner.calls
         if len(call["args"]) >= 2
-        and call["args"][0] == "tee"
-        and call["args"][1] == _DROPIN_PATH
+        and is_atomic_write_command(command=call["args"])
+        and call["args"][-1] == _DROPIN_PATH
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -295,7 +296,7 @@ def test_add_export_skipped_when_line_present():
 
     tee_calls = [
         call for call in runner.calls
-        if len(call["args"]) >= 1 and call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     reload_calls = [
@@ -321,11 +322,11 @@ def test_add_export_dry_run_short_circuits():
     result = manager.add_export(entry=entry)
 
     testbase.assert_equal(result.status, NfsActionStatus.DRY_RUN)
-    testbase.assert_equal(result.command[0], "tee")
+    testbase.assert_true(is_atomic_write_command(command=result.command))
 
     tee_calls = [
         call for call in runner.calls
-        if len(call["args"]) >= 1 and call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     reload_calls = [
@@ -343,7 +344,7 @@ def test_add_export_failure_does_not_reload():
     """
     runner = _MockRunner()
     _seed_cat(runner, path=_DROPIN_PATH, body=None)
-    runner.results[("tee", _DROPIN_PATH)] = _fail(
+    runner.results[tuple(atomic_write_command(path=_DROPIN_PATH))] = _fail(
         stderr="tee: cannot open", exit_code=1,
     )
 
@@ -356,7 +357,7 @@ def test_add_export_failure_does_not_reload():
     testbase.assert_equal(result.status, NfsActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal("tee: cannot open" in result.stderr, True)
-    testbase.assert_equal(result.command[0], "tee")
+    testbase.assert_true(is_atomic_write_command(command=result.command))
 
     reload_calls = [
         call for call in runner.calls
@@ -373,7 +374,7 @@ def test_add_export_reload_failure_propagates():
     """
     runner = _MockRunner()
     _seed_cat(runner, path=_DROPIN_PATH, body=None)
-    runner.results[("tee", _DROPIN_PATH)] = _ok()
+    runner.results[tuple(atomic_write_command(path=_DROPIN_PATH))] = _ok()
     runner.results[("exportfs", "-r")] = _fail(
         stderr="exportfs: invalid", exit_code=2,
     )
@@ -415,7 +416,7 @@ def test_update_export_replaces_existing_line():
     testbase.assert_equal(result.status, NfsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -448,7 +449,7 @@ def test_update_export_skipped_when_unchanged():
     testbase.assert_equal(result.status, NfsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -480,7 +481,7 @@ def test_remove_export_strips_line_and_reloads():
     testbase.assert_equal(result.status, NfsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -511,7 +512,7 @@ def test_remove_export_skipped_when_absent():
     testbase.assert_equal(result.status, NfsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -561,7 +562,7 @@ def test_remove_export_rm_fs_when_empty():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
 
@@ -888,7 +889,7 @@ def test_set_idmap_domain_writes_directive():
     )
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee" and call["args"][1] == _IDMAPD_CONF
+        if is_atomic_write_command(command=call["args"]) and call["args"][-1] == _IDMAPD_CONF
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -913,7 +914,7 @@ def test_set_idmap_domain_skipped_when_unchanged():
     testbase.assert_equal(result.status, NfsActionStatus.SKIPPED)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 0)
     return
@@ -978,7 +979,7 @@ def test_set_directive_upserts_value():
     testbase.assert_equal(result.status, NfsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee" and call["args"][1] == _NFS_CONF
+        if is_atomic_write_command(command=call["args"]) and call["args"][-1] == _NFS_CONF
     ]
     testbase.assert_equal(len(tee_calls), 1)
     written = tee_calls[0]["stdin"]
@@ -1030,7 +1031,7 @@ def test_remove_directive_strips_line():
     testbase.assert_equal(result.status, NfsActionStatus.SUCCESS)
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee" and call["args"][1] == _NFS_CONF
+        if is_atomic_write_command(command=call["args"]) and call["args"][-1] == _NFS_CONF
     ]
     written = tee_calls[0]["stdin"]
     testbase.assert_equal("threads" in written, False)
@@ -1115,7 +1116,7 @@ def test_writes_elevate():
 
     tee_calls = [
         call for call in runner.calls
-        if call["args"][0] == "tee"
+        if is_atomic_write_command(command=call["args"])
     ]
     testbase.assert_equal(len(tee_calls), 1)
     testbase.assert_equal(tee_calls[0]["elevated"], True)

@@ -5,6 +5,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
+from ccai.sysman.linux.redhat.featurebase import is_atomic_write_command
 from ccai.sysman.linux.redhat.kernelparameters import (
     KernelManagerConfig,
     KernelModuleActionStatus,
@@ -111,7 +112,7 @@ def test_persist_writes_drop_in_file():
     manager = KernelParamManager(runner, KernelManagerConfig(elevated=True))
     result = manager.persist("fs.file-max", "100000", "99-app.conf")
     testbase.assert_equal(result.status, KernelParamActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("fs.file-max = 100000" in tee_calls[0]["stdin"])
     return
 
@@ -191,7 +192,7 @@ def test_module_persist_load_appends_file():
     manager = KernelModuleManager(runner, KernelManagerConfig(elevated=True))
     result = manager.persist_load("nf_conntrack", "app.conf")
     testbase.assert_equal(result.status, KernelModuleActionStatus.SUCCESS)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    tee_calls = [c for c in runner.calls if is_atomic_write_command(command=c["args"])]
     testbase.assert_true("nf_conntrack" in tee_calls[0]["stdin"])
     testbase.assert_true("other_mod" in tee_calls[0]["stdin"])
     return

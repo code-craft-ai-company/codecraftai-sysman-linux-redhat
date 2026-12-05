@@ -8,13 +8,13 @@ The coordinator instantiates `CommandExecutor` and calls its methods to run comm
 sequences, and shell scripts through the `ICommandRunner` abstraction.
 
 No `subprocess` calls, file system access, or environment inspection occurs directly
-inside this module, except for:
-- Creating and deleting a temporary script file for `run_script()` (via `tempfile` and
-  `pathlib`).
-- Checking that a `working_dir` path exists (via `pathlib.Path.is_dir()`).
-- Merging caller-supplied `env` with `os.environ` for `run()` and `run_script()`.
-
-Everything else goes through `ICommandRunner`.
+inside this module.  Everything goes through `ICommandRunner`, so every check and every
+file happens on the host the runner executes on (MYT-105):
+- `run_script()` feeds the script to `bash -s` on stdin; no temporary file is written.
+- A `working_dir` is checked on the target with `test -d <dir>` through the runner.
+- Only the caller-supplied `env` overrides are handed to the runner; the controller's
+  `os.environ` is never copied into them (the local runner merges the overrides with
+  its own process environment; the SSH runner exports only them).
 
 The feature works identically whether the underlying runner executes locally (via 
 `LocalCommandRunner`) or remotely over SSH (via `SSHCommandRunner`). When using SSH, the
@@ -83,7 +83,7 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
 |---|---|---|
 | `run` | `(args, *, elevated, working_dir, env, timeout_seconds, on_output, on_error) → CommandResult` | Execute a single command |
 | `run_sequence` | `(commands, *, stop_on_failure) → SequenceResult` | Execute an ordered list of `CommandSpec` objects |
-| `run_script` | `(script, *, elevated, working_dir, env, timeout_seconds, on_output, on_error) → CommandResult` | Write script to temp file and run via `bash` |
+| `run_script` | `(script, *, elevated, working_dir, env, timeout_seconds, on_output, on_error) → CommandResult` | Feed the script to `bash -s` on stdin through the runner |
 
 All keyword-only arguments are optional with documented defaults.
 
@@ -168,10 +168,12 @@ class ICommandRunner(Protocol):
 ### `run(args, *, elevated, working_dir, env, timeout_seconds, on_output, on_error)`
 
 1. If `dry_run=True`: return `CommandResult(success=True, exit_code=0, stdout="", stderr="", args=args, dry_run=True)`.
-2. If `working_dir` is not `None` and `Path(working_dir).is_dir()` is `False`:
-   return `CommandResult(success=False, exit_code=1, stdout="", stderr=f"working_dir does not exist: {working_dir}", args=args)`.
-3. Build merged env: `{**os.environ, **env}` when `env` is provided; else `None`.
-4. Call `self._runner.run(args, elevated=elevated, cwd=working_dir, env=merged_env, timeout=timeout_seconds, on_output=on_output, on_error=on_error)`.
+2. If `working_dir` is not `None`, run `test -d <working_dir>` through the runner (same
+   `elevated` and timeout); when it does not exit 0, return
+   `CommandResult(success=False, exit_code=1, stdout="", stderr=f"working_dir does not exist: {working_dir}", args=args)`
+   without dispatching the command.
+3. Pass the caller's `env` overrides as given (a copy), or `None`.
+4. Call `self._runner.run(args, elevated=elevated, cwd=working_dir, env=env, timeout=timeout_seconds, on_output=on_output, on_error=on_error)`.
 5. Map `RunResult` to `CommandResult`:
    - `success = (run_result.exit_code == 0)`
    - `timed_out = run_result.timed_out`
@@ -192,19 +194,21 @@ class ICommandRunner(Protocol):
 ### `run_script(script, *, elevated, working_dir, env, timeout_seconds, on_output, on_error)`
 
 1. If `dry_run=True`: return `CommandResult(success=True, exit_code=0, stdout="", stderr="", args=["bash", "<dry-run>"], dry_run=True)`.
-2. Write `script` to a `tempfile.NamedTemporaryFile` with `suffix=".sh"`, `delete=False`.
-3. `chmod` the temp file to `0o755` via `os.chmod`.
-4. Call `self.run(["bash", tmpfile_path], elevated=elevated, working_dir=working_dir, env=env, timeout_seconds=timeout_seconds, on_output=on_output, on_error=on_error)`.
-5. Delete the temp file via `Path(tmpfile_path).unlink(missing_ok=True)` in a `finally` block.
-6. Return the `CommandResult` from step 4.
+2. Run `["bash", "-s"]` with `stdin=script` through the same steps as `run()`
+   (working-directory probe on the target, caller `env` overrides only).
+3. Return the resulting `CommandResult`.  No temporary file exists anywhere, so the
+   script runs on the runner's host whether it is local or remote; the script cannot
+   read its own stdin.
 
 ---
 
 ## Environment Merging
 
-The merged environment is computed as `{**os.environ, **caller_env}` so that caller
-values take precedence over inherited process environment.  When `env=None` the runner
-receives `None` and uses its own default (typically the unmodified process environment).
+Only the caller's `env` overrides are passed to the runner.  `LocalCommandRunner`
+merges them over its own process environment (`{**os.environ, **env}`, caller wins);
+`SSHCommandRunner` exports only them on the target, so the controller's environment
+(and any secret in it) never reaches a remote host.  When `env=None` the runner
+receives `None` and uses its own default.
 
 ---
 
@@ -213,7 +217,7 @@ receives `None` and uses its own default (typically the unmodified process envir
 When `CommandExecutorConfig.dry_run=True`:
 - `run()` returns immediately with a synthetic success result and `dry_run=True`.
 - `run_sequence()` builds one synthetic result per spec and returns immediately.
-- `run_script()` returns immediately — the temp file is never created.
+- `run_script()` returns immediately — the runner is never invoked.
 
 ---
 
@@ -235,13 +239,13 @@ When `CommandExecutorConfig.dry_run=True`:
 
 ### Property 3: Working Directory Validation
 
-*For any* command execution with a `working_dir` parameter, if the directory does not exist, the command should return a failure result without invoking the command runner.
+*For any* command execution with a `working_dir` parameter, if the directory does not exist on the target (`test -d` through the runner does not exit 0), the command should return a failure result without the command itself being dispatched.
 
 **Validates: Requirements 4.3**
 
 ### Property 4: Environment Merging Correctness
 
-*For any* command execution with an `env` parameter, the merged environment passed to the runner should contain all keys from `os.environ` plus all keys from the provided `env`, with `env` values taking precedence on conflicts.
+*For any* command execution with an `env` parameter, the environment passed to the runner should equal the provided `env` (no key of the controller's `os.environ` is added); the local runner performs the merge with its own environment, caller values winning.
 
 **Validates: Requirements 5.1, 5.3**
 
@@ -263,9 +267,9 @@ When `CommandExecutorConfig.dry_run=True`:
 
 **Validates: Requirements 2.5**
 
-### Property 8: Script Temp File Cleanup
+### Property 8: Script Delivery on Stdin
 
-*For any* script execution, the temporary script file should be deleted after execution completes, regardless of whether the script succeeded or failed.
+*For any* script execution, the runner should receive `["bash", "-s"]` with the script as its stdin, and no temporary file should be created on the controller.
 
 **Validates: Requirements 3.4**
 
@@ -444,18 +448,17 @@ and use the `ccai.testbase` assertion helpers.
 
 - A local `_MockRunner` dataclass stubs `ICommandRunner`, letting each test queue a
   sequence of `RunResult` instances and inspect the call history.
-- `working_dir` existence checks are verified with a known-bad path for the not-found
-  case; the mock runner is asserted not to have been called.
-- Temp file creation and cleanup for `run_script()` is verified by inspecting the
-  `MockRunner` call args (`args[0] == "bash"`, `args[1]` ends with `.sh`) and confirming
-  the file no longer exists after the call (both success and failure paths).
+- `working_dir` existence checks are verified by queueing a failing `test -d` result
+  and asserting the command itself was never dispatched.
+- `run_script()` is verified by asserting the runner received `["bash", "-s"]` with the
+  script on stdin (both success and failure paths) and that no temp file was created.
 - Sequence stop-on-failure is verified by counting runner invocations against the
   provided spec list.
 - Dry-run for all three methods is verified by asserting the runner is never called.
 - Timeout handling uses a `RunResult(timed_out=True)` and asserts the default timeout
   message is injected when the runner supplies an empty `stderr`.
-- Environment merging is verified by patching `os.environ` and inspecting the `env`
-  kwarg passed to the runner.
+- Environment handling is verified by patching `os.environ` and asserting the `env`
+  kwarg passed to the runner holds only the caller's overrides.
 - No test requires a live system or root access.
 
 ### Property Validation

@@ -130,8 +130,9 @@ external repository access.
 
 1. WHEN the coordinator requests installation from a local file path THE SYSTEM SHALL invoke
    `dnf install -y <filepath>` via the command runner.
-2. WHEN the specified file path does not exist THE SYSTEM SHALL raise a
-   `PackageFileNotFoundError` before invoking any command.
+2. WHEN the specified file path does not exist on the target (`test -f <filepath>`
+   through the command runner exits 1, for every runner) THE SYSTEM SHALL raise a
+   `PackageFileNotFoundError` before invoking `dnf`.
 3. WHEN the installation succeeds THE SYSTEM SHALL return a `PackageActionResult` with
    status `SUCCESS` and the installed package name and version.
 4. WHEN the installation fails THE SYSTEM SHALL return a `PackageActionResult` with status

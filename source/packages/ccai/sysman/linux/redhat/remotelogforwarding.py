@@ -29,6 +29,7 @@ from ccai.sysman.linux.redhat.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+    atomic_write_command,
 )
 
 
@@ -36,7 +37,6 @@ from ccai.sysman.linux.redhat.featurebase import (
 # Module-level constants
 # ----------------------------------------------------------------------
 
-_TEE = "tee"
 _CAT = "cat"
 _RM = "rm"
 _LS = "ls"
@@ -62,6 +62,32 @@ _PROBE_TIMEOUT_SECONDS = "5"
 # bash -c '/dev/tcp' redirect, so it must be restricted to hostname/IP characters
 # to prevent shell-metacharacter injection.
 _PROBE_HOST_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+_PROBE_PORT_MIN = 1
+_PROBE_PORT_MAX = 65535
+
+
+def _coerce_probe_port(*, port) -> Optional[int]:
+    """
+        Return ``port`` as an integer when it is a valid TCP port,
+        otherwise None.  An ``int`` or an all-digit string is accepted;
+        anything else (a string carrying shell syntax included) is not.
+
+        :param port: The caller-supplied port value.
+
+        :returns: The port as an ``int`` in 1..65535, or None.
+    """
+    if isinstance(port, bool):
+        return None
+    if isinstance(port, int):
+        candidate = port
+    elif isinstance(port, str) and port.isascii() and port.isdigit():
+        candidate = int(port)
+    else:
+        return None
+    if candidate < _PROBE_PORT_MIN or candidate > _PROBE_PORT_MAX:
+        return None
+    return candidate
 
 _CONF_SUFFIX = ".conf"
 
@@ -457,7 +483,7 @@ class RemoteLogForwardingManager(BaseFeatureManager):
         cfg = self._typed_config()
         path = self._dropin_path(name=rule.name)
         desired_body = _render_forward_rule(rule=rule)
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         existing = self._read_file(path=path)
         if existing is not None and existing == desired_body:
@@ -784,7 +810,7 @@ class RemoteLogForwardingManager(BaseFeatureManager):
         """
         cfg = self._typed_config()
         path = cfg.journal_upload_conf
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         existing_body = self._read_file(path=path)
         if existing_body is None:
@@ -989,7 +1015,7 @@ class RemoteLogForwardingManager(BaseFeatureManager):
                 cfg.journald_conf_dropin_dir, dropin_name, _CONF_SUFFIX,
             )
 
-        write_command = [_TEE, path]
+        write_command = atomic_write_command(path=path)
 
         existing_body = self._read_file(path=path)
         if existing_body is None:
@@ -1085,7 +1111,9 @@ class RemoteLogForwardingManager(BaseFeatureManager):
         """
         # Refuse hosts containing shell metacharacters (treated as unreachable,
         # honoring the "never raises" contract) -- host enters a shell command below.
-        if not _PROBE_HOST_RE.match(host):
+        # ``fullmatch``: with ``match`` the ``$`` anchor accepts a
+        # trailing newline.
+        if not isinstance(host, str) or _PROBE_HOST_RE.fullmatch(host) is None:
             rtnval = LogForwardingHealth(
                 host=host,
                 port=port,
@@ -1094,6 +1122,20 @@ class RemoteLogForwardingManager(BaseFeatureManager):
                 raw="Invalid collector host; probe refused.",
             )
             return rtnval
+
+        # The port enters the same shell command: accept only an
+        # integer (or an all-digit string) in the TCP port range.
+        probe_port = _coerce_probe_port(port=port)
+        if probe_port is None:
+            rtnval = LogForwardingHealth(
+                host=host,
+                port=port,
+                reachable=False,
+                tls_verified=(False if tls else None),
+                raw="Invalid collector port; probe refused.",
+            )
+            return rtnval
+        port = probe_port
 
         if tls:
             command = [

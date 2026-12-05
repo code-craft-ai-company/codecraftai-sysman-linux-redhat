@@ -146,8 +146,9 @@ subtree, so that compliance reports can summarise posture.
 #### Acceptance Criteria
 
 1. WHEN the coordinator enumerates ACLs recursively THE SYSTEM
-   SHALL invoke `getfacl -R --absolute-names --omit-header
-   <root>` and return `dict[str, AclSet]`.
+   SHALL invoke `getfacl -R --absolute-names <root>` (without
+   `--omit-header`, which would suppress the `# file:` line that keys
+   each block) and return `dict[str, AclSet]`.
 2. WHEN the coordinator enumerates extended attributes recursively
    THE SYSTEM SHALL invoke `lsattr -R <root>` and return
    `dict[str, FileAttributes]`.

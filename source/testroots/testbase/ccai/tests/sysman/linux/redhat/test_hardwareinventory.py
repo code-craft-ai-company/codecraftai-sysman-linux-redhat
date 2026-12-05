@@ -218,3 +218,42 @@ def test_get_firmware_info_detects_uefi():
     testbase.assert_equal(firmware.vendor, "American Megatrends Inc.")
     testbase.assert_true(firmware.is_uefi)
     return
+
+
+def test_get_cpu_info_reads_nested_lscpu_children():
+    """
+        MYT-616: util-linux 2.37 nests Model name / Core(s) per socket /
+        Socket(s) / Flags under ``children``; they are still read.
+    """
+    lscpu_output = json.dumps({
+        "lscpu": [
+            {"field": "Architecture:", "data": "x86_64"},
+            {"field": "CPU(s):", "data": "8"},
+            {
+                "field": "Vendor ID:", "data": "GenuineIntel",
+                "children": [
+                    {
+                        "field": "Model name:", "data": "Intel Xeon",
+                        "children": [
+                            {"field": "Core(s) per socket:", "data": "4"},
+                            {"field": "Socket(s):", "data": "2"},
+                            {"field": "Flags:", "data": "fpu vme sse"},
+                        ],
+                    },
+                ],
+            },
+        ]
+    })
+    runner = _MockRunner()
+    runner.results[("lscpu", "-J")] = RunResult(
+        exit_code=0, stdout=lscpu_output, stderr="", command=["lscpu"],
+    )
+    mgr = HardwareInventoryManager(runner, HardwareInventoryConfig())
+    info = mgr.get_cpu_info()
+    testbase.assert_equal(info.arch, "x86_64")
+    testbase.assert_equal(info.vendor, "GenuineIntel")
+    testbase.assert_equal(info.model_name, "Intel Xeon")
+    testbase.assert_equal(info.cores_per_socket, 4)
+    testbase.assert_equal(info.sockets, 2)
+    testbase.assert_equal(info.flags, ["fpu", "vme", "sse"])
+    return

@@ -59,7 +59,8 @@ implementation.
   - _Requirements: 1.2, 1.3_
 
 - [ ] 13. Implement `join(domain, credential=None,
-  one_time_password=None, user=None)` — password / OTP via `stdin`;
+  one_time_password=None, user=None)` — password via `stdin`, OTP as
+  `--one-time-password=<otp>` (redacted when recorded);
   SKIPPED when already joined; argv MUST NEVER contain the password
   - _Requirements: 2.1, 2.2, 2.4, 2.5, 8.3_
 
@@ -152,7 +153,8 @@ implementation.
 - [ ] 32. Tests for `join`:
   - Password path: assert stdin carries the password; assert argv
     does NOT contain the password
-  - OTP path: assert stdin carries the OTP
+  - OTP path: assert argv carries `--one-time-password=<otp>` and the
+    recorded command is redacted
   - SKIPPED when already joined
   - DRY_RUN short-circuit
   - FAILED mapping

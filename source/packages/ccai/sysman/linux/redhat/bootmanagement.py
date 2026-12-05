@@ -94,21 +94,38 @@ class BootManager(BaseFeatureManager):
     def get_default(self) -> Optional[int]:
         """
             Return the configured default index or None.
+
+            A numeric ``saved_entry`` in ``grub2-editenv list`` is
+            returned as it is.  On BLS-based releases (RHEL 8 and
+            later) ``saved_entry`` normally holds an entry id rather
+            than an index, and the grub environment is readable by root
+            only; in those cases the index is asked of
+            ``grubby --default-index``.  Both commands run with the
+            configured elevation.
         """
         run_result = self._runner.run(
-            ["grub2-editenv", "list"], elevated=False,
+            ["grub2-editenv", "list"], elevated=self._config.elevated,
         )
-        if run_result.exit_code != 0:
+        if run_result.exit_code == 0:
+            for raw in run_result.stdout.splitlines():
+                line = raw.strip()
+                if line.startswith("saved_entry="):
+                    value = line.split("=", 1)[1]
+                    try:
+                        return int(value)
+                    except ValueError:
+                        # An entry id, not an index: resolve it below.
+                        break
+
+        grubby_result = self._runner.run(
+            ["grubby", "--default-index"], elevated=self._config.elevated,
+        )
+        if grubby_result.exit_code != 0:
             return None
-        for raw in run_result.stdout.splitlines():
-            line = raw.strip()
-            if line.startswith("saved_entry="):
-                value = line.split("=", 1)[1]
-                try:
-                    return int(value)
-                except ValueError:
-                    return None
-        return None
+        try:
+            return int(grubby_result.stdout.strip())
+        except ValueError:
+            return None
 
     def regenerate_config(self, path: str = "/boot/grub2/grub.cfg") -> BootActionResult:
         """

@@ -450,16 +450,44 @@ def _parse_dmidecode(*, stdout: str) -> DmiIdentity:
     return identity
 
 
+def _flatten_lscpu_entries(*, entries: list) -> list:
+    """
+        Flatten the ``lscpu -J`` entry tree into a list, parents before
+        their children.
+
+        util-linux 2.37 (RHEL 9) nests ``Model name``, ``Core(s) per
+        socket``, ``Socket(s)``, ``Flags`` ... under the ``children``
+        of ``Vendor ID`` / ``Model name``; other releases print every
+        field at the top level.  Both shapes flatten to the same list.
+
+        :param entries: The value of the top-level ``lscpu`` key.
+
+        :returns: Every entry dict of the tree, in document order.
+    """
+    rtnval: list = []
+    pending: list = list(reversed(entries))
+    while len(pending) > 0:
+        entry = pending.pop()
+        if not isinstance(entry, dict):
+            continue
+        rtnval.append(entry)
+        children = entry.get("children")
+        if isinstance(children, list):
+            pending.extend(reversed(children))
+    return rtnval
+
+
 def _parse_lscpu_json(*, stdout: str) -> CpuInfo:
     """
-        Parse ``lscpu -J`` output into a :class:`CpuInfo`.
+        Parse ``lscpu -J`` output into a :class:`CpuInfo`.  Fields are
+        read wherever they sit in the (possibly nested) entry tree.
     """
     info = CpuInfo()
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError:
         return info
-    entries = data.get("lscpu", [])
+    entries = _flatten_lscpu_entries(entries=data.get("lscpu", []))
     for entry in entries:
         field_name = entry.get("field", "").rstrip(":")
         value = entry.get("data", "")

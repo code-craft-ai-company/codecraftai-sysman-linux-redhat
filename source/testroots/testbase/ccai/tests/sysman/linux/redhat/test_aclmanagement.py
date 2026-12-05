@@ -88,11 +88,15 @@ _GETFACL_OUTPUT_DIR = (
 
 _GETFACL_RECURSIVE_OUTPUT = (
     "# file: /srv/data\n"
+    "# owner: root\n"
+    "# group: root\n"
     "user::rwx\n"
     "group::r-x\n"
     "other::r--\n"
     "\n"
     "# file: /srv/data/inner.txt\n"
+    "# owner: root\n"
+    "# group: root\n"
     "user::rw-\n"
     "user:alice:r--\n"
     "group::r--\n"
@@ -156,8 +160,10 @@ def _make_runner_with_acl_query(
 ) -> _MockRunner:
     runner = _MockRunner()
     if recursive:
+        # MYT-465 / D38: no --omit-header on the recursive call; it
+        # would suppress the '# file:' line that keys each block.
         key = (
-            "getfacl", "-R", "--absolute-names", "--omit-header", path,
+            "getfacl", "-R", "--absolute-names", path,
         )
     else:
         key = (
@@ -256,8 +262,7 @@ def test_query_acl_recursive_returns_dict():
 
 def test_enumerate_acls_dispatches_recursive_command():
     """
-        enumerate_acls() dispatches ``getfacl -R --absolute-names
-        --omit-header``.
+        enumerate_acls() dispatches ``getfacl -R --absolute-names``.
     """
     runner = _make_runner_with_acl_query(
         path="/srv/data",
@@ -267,6 +272,29 @@ def test_enumerate_acls_dispatches_recursive_command():
     mgr = AclManager(runner, AclManagerConfig())
     acl_map = mgr.enumerate_acls("/srv/data")
     testbase.assert_equal(len(acl_map), 2)
+    return
+
+
+def test_enumerate_acls_does_not_pass_omit_header():
+    """
+        MYT-465: ``--omit-header`` suppresses the ``# file:`` line that
+        keys each block, so the recursive call must not pass it; the
+        blocks of real ``getfacl -R`` output (with ``# owner:`` and
+        ``# group:`` lines) are all returned.
+    """
+    runner = _make_runner_with_acl_query(
+        path="/srv/data",
+        output=_GETFACL_RECURSIVE_OUTPUT,
+        recursive=True,
+    )
+    mgr = AclManager(runner, AclManagerConfig())
+    acl_map = mgr.enumerate_acls("/srv/data")
+    getfacl_calls = [c for c in runner.calls if c["args"][0] == "getfacl"]
+    testbase.assert_equal(len(getfacl_calls), 1)
+    testbase.assert_false("--omit-header" in getfacl_calls[0]["args"])
+    testbase.assert_equal(
+        sorted(acl_map.keys()), ["/srv/data", "/srv/data/inner.txt"],
+    )
     return
 
 

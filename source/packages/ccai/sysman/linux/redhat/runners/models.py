@@ -99,6 +99,10 @@ class ExecutionContext:
         :param transport: Identifier of the transport used ("local" or "ssh").
         :param dry_run: Whether this execution is in dry-run mode.
         :param metadata: Free-form dictionary for aspects to store correlation data.
+        :param has_stdin: True when the command is fed a payload on stdin.  The
+                          payload itself is never placed on the context; aspects
+                          use the flag to keep the echo of such a payload (``tee``
+                          copies its stdin to stdout) out of logs.
     """
 
     args: list[str]
@@ -109,3 +113,4 @@ class ExecutionContext:
     transport: str
     dry_run: bool
     metadata: dict[str, Any] = field(default_factory=dict)
+    has_stdin: bool = False

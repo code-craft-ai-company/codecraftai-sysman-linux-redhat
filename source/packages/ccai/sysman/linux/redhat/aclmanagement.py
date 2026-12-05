@@ -755,14 +755,17 @@ class AclManager(BaseFeatureManager):
 
     def _enumerate_acls_via_runner(self, *, root: str) -> dict:
         """
-            Run ``getfacl -R --absolute-names --omit-header <root>``
-            and parse the multi-block output into a dict keyed by path.
+            Run ``getfacl -R --absolute-names <root>`` and parse the
+            multi-block output into a dict keyed by path.
+
+            ``--omit-header`` is NOT passed: it suppresses the
+            ``# file: <path>`` line that keys each block, and without it
+            every block would be dropped.
         """
         argv = [
             self._cfg().getfacl_path,
             "-R",
             "--absolute-names",
-            "--omit-header",
             root,
         ]
         run_result = self._runner.run(list(argv), elevated=False)
@@ -1027,14 +1030,14 @@ def _parse_getfacl_single(*, stdout: str, path: str) -> AclSet:
 
 def _parse_getfacl_recursive(*, stdout: str) -> dict:
     """
-        Parse multi-block ``getfacl -R --omit-header`` output into a
-        dict keyed by path.
+        Parse multi-block ``getfacl -R`` output into a dict keyed by
+        path.
 
-        Each block begins with a ``# file: <path>`` header (we keep
-        the header even though ``--omit-header`` strips the
-        owner/group lines, because the file marker itself is needed
-        to key the dict).  When a block has no header line we silently
-        drop it.
+        Each block begins with a ``# file: <path>`` header, which keys
+        the dict; the ``# owner:`` / ``# group:`` comment lines are
+        ignored.  The caller must therefore not pass
+        ``--omit-header``, which suppresses the ``# file:`` line too.
+        When a block has no header line we silently drop it.
 
         :param stdout: The captured stdout.
 
