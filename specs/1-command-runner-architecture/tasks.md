@@ -105,7 +105,7 @@ items (`[ ]`) identify remaining work.
   - Apply before-aspects
   - Dry-run short-circuits with `RunResult(dry_run=True, transport="ssh")`
   - Build shell command via `_build_shell_command` (env exports, cwd,
-    elevation, optional stdin base64 pipeline)
+    elevation); stdin goes to `run_cmd(stdin=...)`, never the command line
   - Build `AspectsCmd` via `_aspects_for_run` with permissive expected
     statuses and caller/default timeout
   - Call `agent.run_cmd(command_line, aspects)` and map outcome to

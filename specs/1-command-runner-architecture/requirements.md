@@ -207,8 +207,8 @@ The `SSHCommandRunner` captures errors into `RunResult` (with `exit_code=-1` and
 
 #### Acceptance Criteria
 
-1. WHEN the caller supplies a non-None `stdin` parameter to `SSHCommandRunner.run` THE SYSTEM SHALL base64-encode the payload and invoke the command as `printf '%s' <encoded> | base64 -d | <command>`.
-2. WHEN the caller supplies `stdin=None` THE SYSTEM SHALL invoke the command directly without any stdin pipeline.
+1. WHEN the caller supplies a non-None `stdin` parameter to `SSHCommandRunner.run` THE SYSTEM SHALL pass it to `SshAgent.run_cmd(..., stdin=<text>)`, which writes it to the exec channel, AND SHALL NOT put the payload, or any encoding of it, on the remote command line (it can hold file contents, keys or passwords, and the target's process list would show it).
+2. WHEN the caller supplies `stdin=None` THE SYSTEM SHALL call `run_cmd` without the `stdin` keyword.
 3. WHEN `LocalCommandRunner.run` receives `stdin=<text>` THE SYSTEM SHALL pass it as the `input` keyword to `subprocess.run` so the child process receives it on stdin.
 
 ---

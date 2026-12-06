@@ -5,19 +5,21 @@
 # credential handling, jump-host support, multi-user exec, PTY, and
 # file transfer; this module contributes only:
 #   - ICommandRunner-shaped glue (argv + cwd + env + elevated -> shell line)
-#   - Stdin delivery (base64 + pipe) for "tee"-style file writes
+#   - Stdin delivery through SshAgent.run_cmd(stdin=...): the payload is
+#     written to the exec channel, never put on the remote command line
 #   - Reliability metrics bookkeeping around each execution
 #   - Aspect chain composition matching LocalCommandRunner's behaviour
 #
 # Callers use the same ICommandRunner surface regardless of transport.
 
-import base64
 import shlex
 import socket
 import time
 
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+from ccai.errors.exceptions import ConfigurationError, SemanticError
 
 from ccai.sysman.linux.redhat.runners.models import (
     ExecutionContext,
@@ -218,18 +220,29 @@ class SSHCommandRunner:
             args=context.args,
             context=context,
             sudo_path=self._config.sudo_path,
-            stdin_payload=stdin,
         )
 
         aspects_cmd = self._aspects_for_run(timeout=context.timeout)
+
+        # The stdin payload (file contents, keys, passwords) goes to the exec
+        # channel, never into the remote command line where the target's
+        # process list and shell auditing would show it.  It is only passed
+        # when given, so agents without the stdin keyword still run commands.
+        run_kwargs: dict = {"aspects": aspects_cmd}
+        if stdin is not None:
+            run_kwargs["stdin"] = stdin
 
         start_monotonic = time.monotonic()
         error: Optional[Exception] = None
         timed_out = False
         try:
             status, stdout_text, stderr_text = self._agent.run_cmd(
-                command_line, aspects=aspects_cmd,
+                command_line, **run_kwargs,
             )
+        except (ConfigurationError, SemanticError):
+            # A misuse (for example stdin with a PTY agent) is reported, not
+            # turned into a failed command result.
+            raise
         except socket.timeout as ste:
             error = ste
             timed_out = True
@@ -455,15 +468,13 @@ def _build_shell_command(
     args: list[str],
     context: ExecutionContext,
     sudo_path: str,
-    stdin_payload: Optional[str],
 ) -> str:
     """
         Build the shell command line dispatched to :meth:`SshAgent.run_cmd`.
 
-        Incorporates optional environment exports, working-directory change,
-        elevation, and (when ``stdin_payload`` is non-None) a base64
-        encoded stdin stream piped into the command.  Base64 avoids heredoc
-        marker collisions and binary-safety issues for arbitrary payloads.
+        Incorporates optional environment exports, working-directory change
+        and elevation.  A stdin payload is never part of the command line, it
+        is passed to :meth:`SshAgent.run_cmd` as ``stdin``.
     """
     parts: list[str] = []
 
@@ -480,14 +491,7 @@ def _build_shell_command(
 
     quoted_cmd = " ".join(shlex.quote(arg) for arg in command_args)
 
-    if stdin_payload is None:
-        parts.append(quoted_cmd)
-    else:
-        encoded = base64.b64encode(stdin_payload.encode("utf-8")).decode("ascii")
-        piped = "printf '%s' {} | base64 -d | {}".format(
-            shlex.quote(encoded), quoted_cmd,
-        )
-        parts.append(piped)
+    parts.append(quoted_cmd)
 
     full_command = " && ".join(parts)
     return full_command
