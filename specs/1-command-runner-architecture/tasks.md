@@ -121,8 +121,9 @@ items (`[ ]`) identify remaining work.
   - `cd shlex.quote(cwd)` when `cwd` set
   - Prepend `[sudo_path, "-n"]` on elevation
   - shlex-quote all command args
-  - When `stdin_payload` non-None: wrap with
-    `printf '%s' <b64> | base64 -d | <cmd>`
+  - stdin is never on the command line (W11 S0: it goes to
+    `run_cmd(stdin=...)`); bytes stdin adds `base64 -d | <cmd>` and
+    SecretArg elements become `"$__ccai_secret_N"` read by a prelude (W11)
   - Join parts with `&&`
   - _Requirements: 9.3, 9.4, 9.5, 13.1, 13.2, 15_
 
@@ -142,6 +143,16 @@ items (`[ ]`) identify remaining work.
 
 - [x] 18. Expose `reset_metrics()` to clear the `SSHReliabilityMetrics`
   - _Requirements: 3.5_
+
+- [x] 18a. Declare foundations 1.4.0 runner capabilities (W11)
+  - `capabilities` property on both runners; `RunResult.stdout_bytes`
+  - Local: bytes stdin, `capture_bytes`, `stream_output` (Popen reader
+    threads), SecretArg redaction in records
+  - SSH: private/binary stdin (base64 on the channel), `capture_bytes`,
+    SecretArg values over the channel; `streaming_output` not declared
+  - `redact_recorded_command` masks SecretArg; PersistenceAspect hands the
+    backend a redacted result copy
+  - _Requirements: 16_
 
 ## Aspects Layer
 

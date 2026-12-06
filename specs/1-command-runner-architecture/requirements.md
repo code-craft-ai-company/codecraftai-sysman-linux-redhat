@@ -237,3 +237,18 @@ The `SSHCommandRunner` captures errors into `RunResult` (with `exit_code=-1` and
 3. WHEN `elevated=False` THE SYSTEM SHALL not modify the argument vector.
 4. The default `sudo_path` for both runners is `/usr/bin/sudo`; callers may override it via `LocalRunnerConfig.sudo_path` or `SSHRunnerConfig.sudo_path`.
 
+---
+
+### Requirement 16: Optional Runner Capabilities (foundations 1.4.0, W11)
+
+**User Story:** As a consumer of a runner (interop-hyperv, interop-libvirt, interop-vmworkstation, sysman-uefi, sysman-macos), I want each runner to declare the optional features it really delivers, so that I use bytes stdin, raw output, streaming or secret argv elements only where they are honoured.
+
+#### Acceptance Criteria
+
+1. Each runner SHALL expose a `capabilities` property returning `ccai.interfaces.icommandrunner.RunnerCapabilities` with only the flags it delivers: `LocalCommandRunner` declares `private_stdin`, `binary_stdin`, `streaming_output` and `secret_args`; `SSHCommandRunner` declares `private_stdin`, `binary_stdin` and `secret_args` and SHALL NOT declare `streaming_output` (`SshAgent.run_cmd` returns output only after completion).
+2. `run()` SHALL keep its existing parameters, order and defaults and add keyword-only `capture_bytes: bool = False` (both runners) and `stream_output: bool = False` (local only). WHEN neither is passed and `stdin` is text or None THE SYSTEM SHALL run the command exactly as before.
+3. WHEN `stdin` is `bytes` THE `LocalCommandRunner` SHALL write it unchanged to the child's stdin pipe, AND THE `SSHCommandRunner` SHALL write it as base64 text to the exec channel and run the command as `base64 -d | <cmd>`; the payload and its encoding SHALL NOT appear on any command line.
+4. WHEN `capture_bytes=True` THE SYSTEM SHALL set `RunResult.stdout_bytes` to the raw standard output while `stdout` keeps the decoded text (local: same encoding and newline handling as `text=True`, undecodable bytes replaced; SSH: the text SshAgent returns, from whose lossless `surrogateescape` decoding the bytes are recovered). Otherwise `stdout_bytes` SHALL be None.
+5. WHEN `stream_output=True` is passed to `LocalCommandRunner` THE SYSTEM SHALL deliver output chunks to `on_output`/`on_error` on the calling thread as they arrive, return the complete output in the result, stop the command at the timeout (timed-out result with the output read so far) and join its reader threads; an exception from a callback SHALL stop the command and propagate. Without it the callbacks SHALL be called once after completion, as before.
+6. `SecretArg` argv elements SHALL be passed to the process unchanged and SHALL NOT appear in a command log entry, a logged result or a recorded feature result: `redact_recorded_command` masks them (through `redact_argv`) before the RHEL and shared flag tables. `RunResult.command` keeps the `SecretArg` elements (masked `repr`), as it keeps the raw argv today. `SSHCommandRunner` SHALL send each value base64-encoded on the exec channel ahead of the caller's stdin and reference it as a shell variable, so the command line that SshAgent logs and quotes in errors holds no secret value.
+7. A stdin payload SHALL appear in no argv, command line, log record, command log entry, aspect context or error message (`ExecutionContext` carries only `has_stdin`).

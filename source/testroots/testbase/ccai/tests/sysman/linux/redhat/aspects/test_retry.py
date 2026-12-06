@@ -154,3 +154,70 @@ def test_exhausts_retries_and_returns_last_failure():
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(runner.calls, 3)
     return
+
+
+class _FlakyRunner:
+    """
+        Runner double that fails with a retryable exit code until the
+        last attempt and records the keywords of every call.
+    """
+
+    def __init__(self, failures: int) -> None:
+        self._failures = failures
+        self.calls: list = []
+        return
+
+    def run(self, args, **kwargs) -> RunResult:
+        self.calls.append((list(args), dict(kwargs)))
+        exit_code = 0
+        if len(self.calls) <= self._failures:
+            exit_code = 75
+        rtnval = RunResult(exit_code=exit_code, stdout="", stderr="", command=list(args))
+        return rtnval
+
+
+def test_run_with_retries_sends_the_same_stdin_on_every_attempt():
+    """
+        Every retried attempt gets the same stdin and the same optional
+        keywords as the first one.
+    """
+    aspect = RetryAspect(
+        RetryAspectConfig(max_retries=3, backoff_base=0.0, retryable_exit_codes=[75]),
+    )
+    runner = _FlakyRunner(failures=2)
+    on_output = []
+    result = aspect.run_with_retries(
+        runner,
+        ["tee", "/etc/example"],
+        elevated=True,
+        stdin=b"file-content",
+        on_output=on_output.append,
+        capture_bytes=True,
+        stream_output=True,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.retry_count, 2)
+    testbase.assert_equal(len(runner.calls), 3)
+    for _, kwargs in runner.calls:
+        testbase.assert_equal(kwargs["stdin"], b"file-content")
+        testbase.assert_equal(kwargs["elevated"], True)
+        testbase.assert_equal(kwargs["capture_bytes"], True)
+        testbase.assert_equal(kwargs["stream_output"], True)
+        testbase.assert_true(kwargs["on_output"] == on_output.append)
+    return
+
+
+def test_run_with_retries_omits_keywords_that_were_not_given():
+    """
+        Without stdin or the new keywords, the runner sees the same
+        call as before they existed.
+    """
+    aspect = RetryAspect(
+        RetryAspectConfig(max_retries=1, backoff_base=0.0, retryable_exit_codes=[75]),
+    )
+    runner = _FlakyRunner(failures=1)
+    aspect.run_with_retries(runner, ["true"])
+    testbase.assert_equal(len(runner.calls), 2)
+    for _, kwargs in runner.calls:
+        testbase.assert_equal(sorted(kwargs), ["cwd", "elevated", "env", "timeout"])
+    return

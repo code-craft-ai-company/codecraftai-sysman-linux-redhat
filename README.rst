@@ -13,6 +13,7 @@ Highlights
 - Extended coverage for kernel parameters, logs, scheduled tasks, security compliance, containers, boot configuration, Cockpit, Insights, and subscriptions.
 - Mutations routed through ``ICommandRunner`` and ``IFileOperator`` with uniform dry-run, auditing, and mocking.
 - Local- and SSH-runner architecture for reaching hosts directly or over SSH.
+- Both runners declare the optional ``codecraftai-foundations`` 1.4.0 runner capabilities they deliver (``runner_capabilities(runner)``): the local runner declares private and binary stdin, streamed output and ``SecretArg`` redaction; the SSH runner declares all but streamed output.
 - Layered architecture model documented in ``userguide/architecture-layers.md``.
 
 Repository Structure

@@ -34,6 +34,14 @@ class RunResult:
         :param duration_ms: Wall-clock execution time in milliseconds.
         :param retry_count: Number of retry attempts made before success/failure.
         :param transport: Identifier of the transport used: "local" or "ssh".
+        :param stdout_bytes: The raw standard output, set only when the runner
+                             declares ``binary_stdin`` and was called with
+                             ``capture_bytes=True``; otherwise None.
+
+        ``command`` keeps any :class:`ccai.interfaces.icommandrunner.SecretArg`
+        elements as they are (their ``repr`` is masked); every command log
+        and recorded result stores the redacted copy made by
+        :func:`ccai.sysman.linux.redhat.featurebase.redact_recorded_command`.
     """
 
     exit_code: int
@@ -45,6 +53,7 @@ class RunResult:
     duration_ms: Optional[float] = None
     retry_count: int = 0
     transport: str = "local"
+    stdout_bytes: Optional[bytes] = None
 
     @property
     def success(self) -> bool:
