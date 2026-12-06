@@ -492,14 +492,14 @@ websocket = ["websocket-client (>=1.8.0,<2.0.0)"]
 
 [[package]]
 name = "codecraftai-interop"
-version = "1.6.0"
+version = "1.7.0"
 description = "Code Craft AI - Interop Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_interop-1.6.0-py3-none-any.whl", hash = "sha256:6dcbd2e1aad317897d5e1877d4dbdf88af1f9ba7f89acef87086a1fd51ba1103"},
-    {file = "codecraftai_interop-1.6.0.tar.gz", hash = "sha256:6a358a7c515a50e17a43ac9385a5fe5e85e7077b2551e575177568b1ecd5c8d8"},
+    {file = "codecraftai_interop-1.7.0-py3-none-any.whl", hash = "sha256:379a92e1fa4b86d437d24f36ac2c3e9f5368498880deeb776087e2d454f7e8a0"},
+    {file = "codecraftai_interop-1.7.0.tar.gz", hash = "sha256:b3c2c714fa795bb2232641e72b112cc4537b8a75892f61751986752afc9755b0"},
 ]
 
 [package.dependencies]
@@ -1049,4 +1049,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "eb5d3cb6e54815b6ad27dd9c2ca7f94c55b61888afb09e313a91ec09fbc76d67"
+content-hash = "31578689497bb98887c6b19f05e3b1483e12b9d188dbbe9218883753396ca7a3"

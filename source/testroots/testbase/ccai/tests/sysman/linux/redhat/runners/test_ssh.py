@@ -3,13 +3,14 @@
 # The adapter itself is transport-agnostic; these tests feed it a stub
 # SshAgent that captures the shell command line and queued response.
 
-import base64
 import socket
 
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from ccai import testbase
+
+from ccai.errors.exceptions import SemanticError
 
 from ccai.sysman.linux.redhat.runners.models import SSHErrorType
 from ccai.sysman.linux.redhat.runners.ssh import SSHCommandRunner, SSHRunnerConfig
@@ -34,8 +35,11 @@ class _FakeSshAgent:
         pty_params: Any = None,
         aspects: Any = None,
         ssh_client: Any = None,
+        **kwargs: Any,
     ) -> tuple:
-        self.calls.append({"command": command, "aspects": aspects})
+        call = {"command": command, "aspects": aspects}
+        call.update(kwargs)
+        self.calls.append(call)
         if self.raise_on_run is not None:
             raise self.raise_on_run
         if len(self.queued_results) > 0:
@@ -108,20 +112,50 @@ def test_cwd_and_env_are_chained_with_ampersand():
     return
 
 
-def test_stdin_is_piped_via_base64_decode():
+def test_stdin_goes_to_the_channel_not_the_command_line():
     """
-        Supplying stdin must wrap the command in a base64 pipe so the payload
-        reaches the remote command's stdin verbatim.
+        A stdin payload (file contents, keys, passwords) must be passed to
+        run_cmd as ``stdin`` and appear nowhere in the remote command line,
+        where the target's process list would show it.
     """
     agent = _FakeSshAgent(queued_results=[(0, "", "")])
     runner = _make_runner(agent)
-    payload = "line1\nline2\n"
-    runner.run(["tee", "/etc/app.conf"], stdin=payload)
-    sent = agent.calls[-1]["command"]
-    testbase.assert_true("base64 -d" in sent)
-    testbase.assert_true("tee /etc/app.conf" in sent)
-    expected_encoded = base64.b64encode(payload.encode("utf-8")).decode("ascii")
-    testbase.assert_true(expected_encoded in sent)
+    payload = "s3cret-line1\nline2\n"
+    runner.run(["tee", "/etc/app.conf"], stdin=payload, elevated=True)
+    call = agent.calls[-1]
+    testbase.assert_equal(call["stdin"], payload)
+    testbase.assert_true("tee /etc/app.conf" in call["command"])
+    testbase.assert_true("s3cret" not in call["command"])
+    testbase.assert_true("base64" not in call["command"])
+    testbase.assert_true("printf" not in call["command"])
+    return
+
+
+def test_stdin_keyword_is_only_passed_when_given():
+    """
+        Without stdin the agent is called without the keyword, so agents
+        written before it existed keep working.
+    """
+    agent = _FakeSshAgent(queued_results=[(0, "", "")])
+    runner = _make_runner(agent)
+    runner.run(["ls"])
+    testbase.assert_true("stdin" not in agent.calls[-1])
+    return
+
+
+def test_stdin_misuse_is_raised_not_turned_into_a_result():
+    """
+        A SemanticError from the agent (for example stdin refused for a PTY
+        agent) is raised to the caller instead of becoming exit code -1.
+    """
+    agent = _FakeSshAgent(raise_on_run=SemanticError("stdin cannot be used with a PTY"))
+    runner = _make_runner(agent)
+    raised = None
+    try:
+        runner.run(["cat"], stdin="data")
+    except SemanticError as xcpt:
+        raised = xcpt
+    testbase.assert_true(raised is not None)
     return
 
 
