@@ -7,19 +7,24 @@
 #   - ICommandRunner-shaped glue (argv + cwd + env + elevated -> shell line)
 #   - Stdin delivery through SshAgent.run_cmd(stdin=...): the payload is
 #     written to the exec channel, never put on the remote command line
+#     (bytes stdin travels as base64 text on the channel, decoded remotely)
+#   - SecretArg argv elements travel on the channel too, so the command
+#     line that SshAgent logs holds only shell variable references
 #   - Reliability metrics bookkeeping around each execution
 #   - Aspect chain composition matching LocalCommandRunner's behaviour
 #
 # Callers use the same ICommandRunner surface regardless of transport.
 
+import base64
 import shlex
 import socket
 import time
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from ccai.errors.exceptions import ConfigurationError, SemanticError
+from ccai.interfaces.icommandrunner import RunnerCapabilities, SecretArg
 
 from ccai.sysman.linux.redhat.runners.models import (
     ExecutionContext,
@@ -30,6 +35,29 @@ from ccai.sysman.linux.redhat.runners.models import (
 
 if TYPE_CHECKING:
     from ccai.sysman.linux.redhat.aspects.base import IExecutionAspect
+
+
+# The optional foundations runner features this runner delivers.  stdin
+# goes to the exec channel (SshAgent.run_cmd(stdin=...)); bytes stdin is
+# sent there as base64 text and decoded on the target (``base64 -d |``);
+# raw stdout is recovered from SshAgent's lossless 'surrogateescape'
+# decoding; SecretArg values are sent on the channel and never reach the
+# command line SshAgent logs.  SshAgent.run_cmd returns the output only
+# after completion, so streaming_output is not declared.
+SSH_RUNNER_CAPABILITIES = RunnerCapabilities(
+    private_stdin=True,
+    binary_stdin=True,
+    streaming_output=False,
+    secret_args=True,
+)
+
+# SshAgent decodes command output from UTF-8 with this error handler,
+# which keeps every undecodable byte, so encoding the text back with it
+# gives the exact bytes the command wrote.
+_LOSSLESS_DECODE_ERRORS = "surrogateescape"
+
+# Prefix of the remote shell variables that receive SecretArg values.
+_SECRET_VARIABLE_PREFIX = "__ccai_secret_"
 
 
 def _import_ssh_deps() -> tuple:
@@ -103,6 +131,10 @@ class SSHCommandRunner:
     """
         :class:`ICommandRunner` implementation that delegates SSH execution
         to :class:`ccai.interop.protocols.ssh.sshagent.SshAgent`.
+
+        Declares ``private_stdin``, ``binary_stdin`` and ``secret_args`` (see
+        :attr:`capabilities`), not ``streaming_output``: ``SshAgent.run_cmd``
+        hands back the output only when the command has finished.
     """
 
     def __init__(self, config: SSHRunnerConfig) -> None:
@@ -128,6 +160,14 @@ class SSHCommandRunner:
             The active :class:`SSHRunnerConfig`.
         """
         return self._config
+
+    @property
+    def capabilities(self) -> RunnerCapabilities:
+        """
+            The optional foundations runner features this runner delivers;
+            read it with :func:`ccai.interfaces.icommandrunner.runner_capabilities`.
+        """
+        return SSH_RUNNER_CAPABILITIES
 
     @property
     def agent(self) -> Any:
@@ -183,11 +223,24 @@ class SSHCommandRunner:
         on_output: Optional[Callable[[str], None]] = None,
         on_error: Optional[Callable[[str], None]] = None,
         capture_output: bool = True,
-        stdin: Optional[str] = None,
+        stdin: Union[str, bytes, None] = None,
+        capture_bytes: bool = False,
     ) -> RunResult:
         """
             Execute a command on the remote host through the wrapped
             :class:`SshAgent` and return a :class:`RunResult`.
+
+            :param stdin: Payload for the command's standard input, written
+                          to the exec channel, or None.  ``bytes`` are sent as
+                          base64 text on the channel and decoded on the
+                          target (``base64 -d | <cmd>``).
+            :param capture_bytes: When True, :attr:`RunResult.stdout_bytes`
+                                  holds the raw standard output.
+
+            :class:`SecretArg` elements of ``args`` are sent on the channel
+            ahead of the payload and read into shell variables by the remote
+            shell, so the command line (which SshAgent logs and puts in its
+            error messages) holds only the variable names.
         """
         context = ExecutionContext(
             args=list(args),
@@ -210,16 +263,21 @@ class SSHCommandRunner:
                 command=list(context.args),
                 dry_run=True,
                 transport="ssh",
+                stdout_bytes=b"" if capture_bytes else None,
             )
             final_dry = self._apply_after_aspects(context=context, result=dry_result)
             return final_dry
 
         self._ensure_agent()
 
+        binary_stdin = isinstance(stdin, (bytes, bytearray))
+        secret_values = [arg for arg in context.args if isinstance(arg, SecretArg)]
+
         command_line = _build_shell_command(
             args=context.args,
             context=context,
             sudo_path=self._config.sudo_path,
+            decode_base64_stdin=binary_stdin,
         )
 
         aspects_cmd = self._aspects_for_run(timeout=context.timeout)
@@ -227,10 +285,15 @@ class SSHCommandRunner:
         # The stdin payload (file contents, keys, passwords) goes to the exec
         # channel, never into the remote command line where the target's
         # process list and shell auditing would show it.  It is only passed
-        # when given, so agents without the stdin keyword still run commands.
+        # when there is something to send, so agents without the stdin
+        # keyword still run plain commands.
+        channel_text = _channel_stdin(
+            secret_values=secret_values,
+            stdin=stdin,
+        )
         run_kwargs: dict = {"aspects": aspects_cmd}
-        if stdin is not None:
-            run_kwargs["stdin"] = stdin
+        if channel_text is not None:
+            run_kwargs["stdin"] = channel_text
 
         start_monotonic = time.monotonic()
         error: Optional[Exception] = None
@@ -261,14 +324,20 @@ class SSHCommandRunner:
         if on_error is not None and len(stderr_text) > 0:
             on_error(stderr_text)
 
+        stdout_final = stdout_text if stdout_text is not None else ""
+        stdout_raw: Optional[bytes] = None
+        if capture_bytes:
+            stdout_raw = stdout_final.encode("utf-8", _LOSSLESS_DECODE_ERRORS)
+
         result = RunResult(
             exit_code=status if status is not None else -1,
-            stdout=stdout_text if stdout_text is not None else "",
+            stdout=stdout_final,
             stderr=stderr_text if stderr_text is not None else "",
             command=list(context.args),
             timed_out=timed_out,
             transport="ssh",
             duration_ms=(end_monotonic - start_monotonic) * 1000.0,
+            stdout_bytes=stdout_raw,
         )
 
         self._update_metrics(result=result, error=error)
@@ -463,20 +532,80 @@ class SSHCommandRunner:
         return current
 
 
+def _channel_stdin(
+    *,
+    secret_values: list[str],
+    stdin: Union[str, bytes, bytearray, None],
+) -> Optional[str]:
+    """
+        Build the text written to the exec channel: one base64 line per
+        :class:`SecretArg` (read by the prelude of the command line), then
+        the caller's payload (text as given, ``bytes`` as base64 text).
+
+        :param secret_values: The SecretArg elements of the argv, in order.
+        :param stdin: The caller's stdin payload, or None.
+
+        :returns: The channel text, or None when there is nothing to send.
+    """
+    pieces: list[str] = []
+    for secret in secret_values:
+        encoded = base64.b64encode(str(secret).encode("utf-8")).decode("ascii")
+        pieces.append(encoded + "\n")
+
+    if isinstance(stdin, (bytes, bytearray)):
+        pieces.append(base64.b64encode(bytes(stdin)).decode("ascii"))
+    elif stdin is not None:
+        pieces.append(stdin)
+    elif len(pieces) == 0:
+        return None
+
+    rtnval = "".join(pieces)
+    return rtnval
+
+
+def _secret_prelude(variable: str) -> str:
+    """
+        The shell clause that reads one base64 line from stdin into
+        ``variable`` and decodes it there.  ``read``, ``printf`` and the
+        assignments are shell builtins, so the value never appears in a
+        command line; the trailing ``x`` keeps trailing newlines of the
+        value that command substitution would otherwise strip.
+    """
+    rtnval = (
+        "IFS= read -r {var} && "
+        "{var}=\"$(printf '%s' \"${var}\" | base64 -d && printf x)\" && "
+        "{var}=\"${{{var}%x}}\""
+    ).format(var=variable)
+    return rtnval
+
+
 def _build_shell_command(
     *,
     args: list[str],
     context: ExecutionContext,
     sudo_path: str,
+    decode_base64_stdin: bool = False,
 ) -> str:
     """
         Build the shell command line dispatched to :meth:`SshAgent.run_cmd`.
 
         Incorporates optional environment exports, working-directory change
         and elevation.  A stdin payload is never part of the command line, it
-        is passed to :meth:`SshAgent.run_cmd` as ``stdin``.
+        is passed to :meth:`SshAgent.run_cmd` as ``stdin``; with
+        ``decode_base64_stdin`` (bytes stdin) the command reads it through
+        ``base64 -d |``.  Each :class:`SecretArg` element becomes a quoted
+        reference to a shell variable that a prelude reads from stdin (see
+        :func:`_channel_stdin`), so its value is not on the command line.
     """
     parts: list[str] = []
+
+    secret_count = 0
+    for arg in args:
+        if isinstance(arg, SecretArg):
+            parts.append(_secret_prelude(
+                "{}{}".format(_SECRET_VARIABLE_PREFIX, secret_count),
+            ))
+            secret_count += 1
 
     if context.env is not None:
         for key, value in context.env.items():
@@ -489,7 +618,18 @@ def _build_shell_command(
     if context.elevated:
         command_args = [sudo_path, "-n"] + command_args
 
-    quoted_cmd = " ".join(shlex.quote(arg) for arg in command_args)
+    quoted_args: list[str] = []
+    secret_index = 0
+    for arg in command_args:
+        if isinstance(arg, SecretArg):
+            quoted_args.append('"${}{}"'.format(_SECRET_VARIABLE_PREFIX, secret_index))
+            secret_index += 1
+        else:
+            quoted_args.append(shlex.quote(arg))
+    quoted_cmd = " ".join(quoted_args)
+
+    if decode_base64_stdin:
+        quoted_cmd = "base64 -d | " + quoted_cmd
 
     parts.append(quoted_cmd)
 

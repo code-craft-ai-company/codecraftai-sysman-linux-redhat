@@ -16,6 +16,16 @@ class ICommandRunner(Protocol):
         Transport-agnostic interface for executing commands.  Implementations
         are free to execute locally, remotely over SSH, or against a mock
         backend for tests.
+
+        A runner MAY also declare the optional foundations 1.4.0 features
+        through a ``capabilities`` property holding a
+        :class:`ccai.interfaces.icommandrunner.RunnerCapabilities` (read it
+        with :func:`ccai.interfaces.icommandrunner.runner_capabilities`).
+        It is not a member of this Protocol, and neither are the matching
+        ``capture_bytes`` / ``stream_output`` keywords: a caller passes them,
+        or ``bytes`` stdin, only when the runner declares the flag.
+        :class:`LocalCommandRunner` declares every flag;
+        :class:`SSHCommandRunner` declares all but ``streaming_output``.
     """
 
     def run(

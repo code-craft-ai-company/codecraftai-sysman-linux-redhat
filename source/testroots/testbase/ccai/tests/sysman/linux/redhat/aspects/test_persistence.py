@@ -5,6 +5,8 @@ from typing import Optional
 
 from ccai import testbase
 
+from ccai.interfaces.icommandrunner import SecretArg
+
 from ccai.sysman.linux.redhat.aspects.persistence import (
     STDIN_FED_STDOUT_PLACEHOLDER,
     PersistenceAspect,
@@ -230,4 +232,48 @@ def test_after_execute_keeps_stdout_of_ordinary_command():
     aspect.after_execute(context, result)
     entry_id = context.metadata["persistence.entry_id"]
     testbase.assert_equal(storage.updates[entry_id].stdout, "total 0\n")
+    return
+
+
+# ----------------------------------------------------------------------
+# W11: SecretArg elements stay out of the command log
+# ----------------------------------------------------------------------
+
+
+def test_secret_arg_is_redacted_in_the_logged_entry_and_result():
+    """
+        A SecretArg argv element is replaced by the placeholder in the
+        logged entry and in the result handed to the backend; the
+        context and the caller's result keep the real element.
+    """
+    storage = _InMemoryStorage()
+    aspect = PersistenceAspect(PersistenceAspectConfig(storage_backend=storage))
+    secret = SecretArg("vm-pass-123")
+    context = ExecutionContext(
+        args=["vmrun", "-gp", secret, "start", "/vms/a.vmx"],
+        elevated=False,
+        cwd=None,
+        env=None,
+        timeout=None,
+        transport="local",
+        dry_run=False,
+    )
+    aspect.before_execute(context)
+    result = RunResult(
+        exit_code=0, stdout="", stderr="",
+        command=list(context.args), stdout_bytes=b"raw",
+    )
+    returned = aspect.after_execute(context, result)
+    entry_id = context.metadata["persistence.entry_id"]
+
+    testbase.assert_equal(
+        storage.entries[0].command, ["vmrun", "-gp", "***", "start", "/vms/a.vmx"],
+    )
+    logged_result = storage.updates[entry_id]
+    testbase.assert_equal(
+        logged_result.command, ["vmrun", "-gp", "***", "start", "/vms/a.vmx"],
+    )
+    testbase.assert_true(logged_result.stdout_bytes is None)
+    testbase.assert_true(returned is result)
+    testbase.assert_true(returned.command[2] is secret)
     return

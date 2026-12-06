@@ -178,7 +178,27 @@ class RunResult:
     duration_ms: float | None = None
     retry_count: int = 0
     transport: str = "local"  # "local" or "ssh"
+    stdout_bytes: bytes | None = None  # only with capture_bytes=True (W11)
 ```
+
+`command` keeps `SecretArg` elements as given (their `repr` is masked); command logs and
+feature results store the copy made by `featurebase.redact_recorded_command`.
+
+### Runner capabilities (foundations 1.4.0, W11)
+
+Each runner has a `capabilities` property (`RunnerCapabilities`, read with
+`runner_capabilities(runner)`).  Callers pass `capture_bytes`, `stream_output` or `bytes`
+stdin only when the matching flag is declared.
+
+| Flag | `LocalCommandRunner` | `SSHCommandRunner` |
+|---|---|---|
+| `private_stdin` | yes: stdin pipe | yes: `SshAgent.run_cmd(stdin=...)`, the exec channel |
+| `binary_stdin` | yes: bytes to the pipe; `capture_bytes` keeps raw stdout | yes: base64 text on the channel, `base64 -d \| <cmd>` remotely; raw stdout recovered from SshAgent's lossless `surrogateescape` text |
+| `streaming_output` | yes: `Popen` + one reader thread per pipe, callbacks on the calling thread, timeout kills and joins | no: `run_cmd` returns only after completion |
+| `secret_args` | yes: records use `redact_recorded_command` (`redact_argv` first) | yes: values travel base64-encoded on the channel and are read into shell variables (`IFS= read -r`), so SshAgent's logged command line holds only `"$__ccai_secret_N"` |
+
+The plain text path (text or no stdin, no new keyword) is unchanged: `subprocess.run(text=True)`
+locally, `run_cmd` without `stdin` over SSH when there is nothing to send.
 
 ### `SSHReliabilityMetrics`
 

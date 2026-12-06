@@ -12,6 +12,7 @@ from typing import Callable, Optional
 from ccai import testbase
 
 from ccai.errors.exceptions import SkipError
+from ccai.interfaces.icommandrunner import SecretArg
 
 from ccai.sysman.linux.redhat.featurebase import (
     ATOMIC_WRITE_ARGV0,
@@ -519,6 +520,26 @@ def test_redact_recorded_command_hides_realm_one_time_password():
     testbase.assert_equal(redacted[:3], ["realm", "join", "example.com"])
     testbase.assert_true(redacted[3].startswith("--one-time-password="))
     testbase.assert_true("OTP-123" not in " ".join(redacted))
+    return
+
+
+def test_redact_recorded_command_masks_secret_arg_elements():
+    """
+        W11: every SecretArg element is replaced by the placeholder, in
+        any position, alongside the flag-table rules; the input list is
+        not changed.
+    """
+    command = [
+        "vmrun", "-T", "ws", "-gp", SecretArg("vm-pass"),
+        "--password", "s3cret", SecretArg("--token-file=/x"),
+    ]
+    redacted = redact_recorded_command(command=command)
+    testbase.assert_equal(
+        redacted,
+        ["vmrun", "-T", "ws", "-gp", "***", "--password", "***", "***"],
+    )
+    testbase.assert_true(isinstance(command[4], SecretArg))
+    testbase.assert_equal(str(command[4]), "vm-pass")
     return
 
 

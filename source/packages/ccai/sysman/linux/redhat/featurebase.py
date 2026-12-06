@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Optional
 
+from ccai.interfaces.icommandrunner import redact_argv
+
 from ccai.sysman.common.commandredaction import (
     REDACTED_PLACEHOLDER,
     redact_command,
@@ -41,7 +43,10 @@ def redact_recorded_command(
         Return a copy of an argv list that is safe to record on a
         result object or in a command log: the shared
         :func:`ccai.sysman.common.commandredaction.redact_command`
-        rules, plus the secret-bearing flags of RHEL tooling.
+        rules, plus the secret-bearing flags of RHEL tooling, plus every
+        :class:`ccai.interfaces.icommandrunner.SecretArg` element
+        (replaced by the same placeholder through
+        :func:`ccai.interfaces.icommandrunner.redact_argv`).
 
         Only the RECORDED copy is changed; the argv handed to the
         runner is never touched.
@@ -50,7 +55,14 @@ def redact_recorded_command(
 
         :returns: A redacted copy of the argv list, or ``None``.
     """
-    shared_redacted = redact_command(command=command)
+    if command is None:
+        return None
+
+    # SecretArg elements (foundations 1.4.0) are masked first, whatever
+    # their position, so the flag tables below never see their values.
+    shared_redacted = redact_command(
+        command=redact_argv(command, REDACTED_PLACEHOLDER),
+    )
     if shared_redacted is None:
         return None
 

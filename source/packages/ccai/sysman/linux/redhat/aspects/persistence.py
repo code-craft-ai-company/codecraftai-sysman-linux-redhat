@@ -2,6 +2,7 @@
 #
 # Execution aspect that logs command executions to a storage backend.
 
+import dataclasses
 import logging
 import time
 import uuid
@@ -123,13 +124,18 @@ class PersistenceAspect:
             LOGGER.warning("PersistenceAspect: missing entry id in metadata")
             return result
 
-        logged_result = result
+        # The backend gets the redacted argv (SecretArg elements and secret
+        # flag values masked), never the live command list of the result.
+        logged_command = redact_recorded_command(command=list(result.command))
+        logged_result = dataclasses.replace(
+            result, command=logged_command, stdout_bytes=None,
+        )
         if not self._config.log_output:
             logged_result = RunResult(
                 exit_code=result.exit_code,
                 stdout="",
                 stderr="",
-                command=result.command,
+                command=logged_command,
                 timed_out=result.timed_out,
                 dry_run=result.dry_run,
                 duration_ms=result.duration_ms,
@@ -143,7 +149,7 @@ class PersistenceAspect:
                 exit_code=result.exit_code,
                 stdout=STDIN_FED_STDOUT_PLACEHOLDER,
                 stderr=result.stderr,
-                command=result.command,
+                command=logged_command,
                 timed_out=result.timed_out,
                 dry_run=result.dry_run,
                 duration_ms=result.duration_ms,
