@@ -36,7 +36,8 @@ from ccai.sysman.common.sshposixcommand import (
 )
 from ccai.sysman.common.sshrunnersupport import (
     LOSSLESS_DECODE_ERRORS,
-    SSH_RUNNER_CAPABILITIES as _COMMON_SSH_RUNNER_CAPABILITIES,
+    SSH_STREAMING_RUNNER_CAPABILITIES as _COMMON_SSH_RUNNER_CAPABILITIES,
+    OutputStreamRelay,
     classify_ssh_error,
     lossless_output_bytes,
     run_aspects,
@@ -164,9 +165,11 @@ class SSHCommandRunner:
         :class:`ICommandRunner` implementation that delegates SSH execution
         to :class:`ccai.interop.protocols.ssh.sshagent.SshAgent`.
 
-        Declares ``private_stdin``, ``binary_stdin`` and ``secret_args`` (see
-        :attr:`capabilities`), not ``streaming_output``: ``SshAgent.run_cmd``
-        hands back the output only when the command has finished.
+        Declares ``private_stdin``, ``binary_stdin``, ``secret_args`` and
+        ``streaming_output`` (see :attr:`capabilities`): with
+        ``stream_output=True`` the ``on_output``/``on_error`` callbacks get
+        the output while the command runs (interop 2.1.0); without it they
+        get it once, after the command.
     """
 
     def __init__(self, config: SSHRunnerConfig) -> None:
@@ -257,6 +260,7 @@ class SSHCommandRunner:
         capture_output: bool = True,
         stdin: Union[str, bytes, None] = None,
         capture_bytes: bool = False,
+        stream_output: bool = False,
     ) -> RunResult:
         """
             Execute a command on the remote host through the wrapped
@@ -268,6 +272,12 @@ class SSHCommandRunner:
                           target (``base64 -d | <cmd>``).
             :param capture_bytes: When True, :attr:`RunResult.stdout_bytes`
                                   holds the raw standard output.
+            :param stream_output: When True (``streaming_output``), the
+                                  callbacks get the output while the
+                                  command runs (interop 2.1.0
+                                  ``run_cmd(on_output=, on_error=)``).  An
+                                  exception a callback raises stops the
+                                  command and propagates.
 
             :class:`SecretArg` elements of ``args`` are sent on the channel
             ahead of the payload and read into shell variables by the remote
@@ -332,6 +342,12 @@ class SSHCommandRunner:
         if channel_text is not None:
             run_kwargs["stdin"] = channel_text
 
+        # stream_output: the callbacks get the chunks while the command runs.
+        relay = None
+        if stream_output is True:
+            relay = OutputStreamRelay(on_output, on_error)
+            run_kwargs.update(relay.run_cmd_kwargs())
+
         start_monotonic = time.monotonic()
         error: Optional[Exception] = None
         timed_out = False
@@ -339,26 +355,37 @@ class SSHCommandRunner:
             status, stdout_text, stderr_text = self._agent.run_cmd(
                 command_line, **run_kwargs,
             )
+            if relay is not None:
+                relay.finish()
         except (ConfigurationError, SemanticError):
             # A misuse (for example stdin with a PTY agent) is reported, not
             # turned into a failed command result.
             raise
         except socket.timeout as ste:
+            if relay is not None and relay.is_callback_error(ste):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = ste
             timed_out = True
             status, stdout_text, stderr_text = -1, "", "Command timed out"
         except TimeoutError as toe:
+            if relay is not None and relay.is_callback_error(toe):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = toe
             timed_out = True
             status, stdout_text, stderr_text = -1, "", str(toe) or "Command timed out"
         except Exception as ex:
+            if relay is not None and relay.is_callback_error(ex):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = ex
             status, stdout_text, stderr_text = -1, "", str(ex)
         end_monotonic = time.monotonic()
 
-        if on_output is not None and len(stdout_text) > 0:
+        if relay is None and on_output is not None and len(stdout_text) > 0:
             on_output(stdout_text)
-        if on_error is not None and len(stderr_text) > 0:
+        if relay is None and on_error is not None and len(stderr_text) > 0:
             on_error(stderr_text)
 
         stdout_final = stdout_text if stdout_text is not None else ""
