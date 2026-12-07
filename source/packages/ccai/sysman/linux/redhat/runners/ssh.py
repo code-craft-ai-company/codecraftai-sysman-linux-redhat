@@ -13,10 +13,11 @@
 #   - Reliability metrics bookkeeping around each execution
 #   - Aspect chain composition matching LocalCommandRunner's behaviour
 #
-# Callers use the same ICommandRunner surface regardless of transport.
+# Callers use the same ICommandRunner surface regardless of transport, and
+# either interop SSH backend ("paramiko" or "native") works: the command line
+# and channel text come from ccai.sysman.common.sshposixcommand, the error
+# classification from ccai.sysman.common.sshrunnersupport (W12 P3).
 
-import base64
-import shlex
 import socket
 import time
 
@@ -25,6 +26,21 @@ from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from ccai.errors.exceptions import ConfigurationError, SemanticError
 from ccai.interfaces.icommandrunner import RunnerCapabilities, SecretArg
+
+from ccai.sysman.common.sshposixcommand import (
+    GNU_BASE64_DECODE,
+    SECRET_VARIABLE_PREFIX,
+    posix_channel_stdin,
+    posix_command_line,
+    posix_secret_prelude,
+)
+from ccai.sysman.common.sshrunnersupport import (
+    LOSSLESS_DECODE_ERRORS,
+    SSH_RUNNER_CAPABILITIES as _COMMON_SSH_RUNNER_CAPABILITIES,
+    classify_ssh_error,
+    lossless_output_bytes,
+    run_aspects,
+)
 
 from ccai.sysman.linux.redhat.runners.models import (
     ExecutionContext,
@@ -43,43 +59,45 @@ if TYPE_CHECKING:
 # raw stdout is recovered from SshAgent's lossless 'surrogateescape'
 # decoding; SecretArg values are sent on the channel and never reach the
 # command line SshAgent logs.  SshAgent.run_cmd returns the output only
-# after completion, so streaming_output is not declared.
-SSH_RUNNER_CAPABILITIES = RunnerCapabilities(
-    private_stdin=True,
-    binary_stdin=True,
-    streaming_output=False,
-    secret_args=True,
-)
+# after completion, so streaming_output is not declared.  The same set as
+# every sysman SSH runner (ccai.sysman.common.sshrunnersupport).
+SSH_RUNNER_CAPABILITIES: RunnerCapabilities = _COMMON_SSH_RUNNER_CAPABILITIES
 
 # SshAgent decodes command output from UTF-8 with this error handler,
 # which keeps every undecodable byte, so encoding the text back with it
 # gives the exact bytes the command wrote.
-_LOSSLESS_DECODE_ERRORS = "surrogateescape"
+_LOSSLESS_DECODE_ERRORS = LOSSLESS_DECODE_ERRORS
 
 # Prefix of the remote shell variables that receive SecretArg values.
-_SECRET_VARIABLE_PREFIX = "__ccai_secret_"
+_SECRET_VARIABLE_PREFIX = SECRET_VARIABLE_PREFIX
 
 
 def _import_ssh_deps() -> tuple:
     """
-        Lazily import codecraftai-interop and paramiko so the package may be
-        imported without the SSH dependency installed.  Raising here only
-        affects callers that actually use SSH functionality.
+        Lazily import codecraftai-interop and codecraftai-credentials so the
+        package may be imported without the SSH dependency installed.
+        Raising here only affects callers that actually use SSH
+        functionality.  paramiko is not imported: interop owns the SSH
+        backends, and the error classifier recognises both backends'
+        exceptions without importing either library.
+
+        :returns: ``(SshAgent, AspectsCmd, SshCredential, exceptions)``, the
+                  last being interop's SSH exceptions module.
     """
     try:
         from ccai.interop.aspects import AspectsCmd
         from ccai.interop.protocols.ssh.sshagent import SshAgent
+        from ccai.interop.protocols.ssh import exceptions as ssh_exceptions
         from ccai.credentials.sshcredential import SshCredential
-        import paramiko
     except ImportError as ie:
         err_msg_lines = [
-            "SSH execution requires 'codecraftai-interop', 'codecraftai-credentials', and 'paramiko'."
+            "SSH execution requires 'codecraftai-interop' and 'codecraftai-credentials'."
         ]
         err_msg_lines.append("    INSTALL: add the packages to your environment")
         err_msg = "\n".join(err_msg_lines)
         raise ImportError(err_msg) from ie
 
-    deps = (SshAgent, AspectsCmd, SshCredential, paramiko)
+    deps = (SshAgent, AspectsCmd, SshCredential, ssh_exceptions)
     return deps
 
 
@@ -111,6 +129,16 @@ class SSHRunnerConfig:
         :param sudo_path: Path to sudo used for elevation on the remote host.
         :param default_timeout: Default completion timeout (seconds) when
                                 the caller does not supply one.
+        :param backend: The interop SSH backend, ``"paramiko"`` or
+                        ``"native"``; None lets interop decide (the
+                        credential's ``ssh_backend``, ``CCAI_SSH_BACKEND``,
+                        then ``"paramiko"``).
+        :param known_hosts_path: A known_hosts file loaded in addition to the
+                                 system one.
+        :param verify_host_keys: True (the default) rejects unknown host
+                                 keys; False accepts them (explicit opt-out
+                                 for ephemeral lab hosts, no protection
+                                 against a man in the middle).
     """
 
     agent: Optional[Any] = None
@@ -125,6 +153,9 @@ class SSHRunnerConfig:
     dry_run: bool = False
     sudo_path: str = "/usr/bin/sudo"
     default_timeout: float = 60.0
+    backend: Optional[str] = None
+    known_hosts_path: Optional[str] = None
+    verify_host_keys: bool = True
 
 
 class SSHCommandRunner:
@@ -148,7 +179,7 @@ class SSHCommandRunner:
         self._ssh_agent_cls: Any = None
         self._aspects_cmd_cls: Any = None
         self._ssh_credential_cls: Any = None
-        self._paramiko_module: Any = None
+        self._ssh_exceptions_module: Any = None
 
         if not config.dry_run:
             self._ensure_agent()
@@ -327,7 +358,7 @@ class SSHCommandRunner:
         stdout_final = stdout_text if stdout_text is not None else ""
         stdout_raw: Optional[bytes] = None
         if capture_bytes:
-            stdout_raw = stdout_final.encode("utf-8", _LOSSLESS_DECODE_ERRORS)
+            stdout_raw = lossless_output_bytes(stdout_final)
 
         result = RunResult(
             exit_code=status if status is not None else -1,
@@ -352,11 +383,11 @@ class SSHCommandRunner:
         if self._agent is not None:
             return
 
-        ssh_agent_cls, aspects_cmd_cls, ssh_credential_cls, paramiko_module = _import_ssh_deps()
+        ssh_agent_cls, aspects_cmd_cls, ssh_credential_cls, ssh_exceptions_module = _import_ssh_deps()
         self._ssh_agent_cls = ssh_agent_cls
         self._aspects_cmd_cls = aspects_cmd_cls
         self._ssh_credential_cls = ssh_credential_cls
-        self._paramiko_module = paramiko_module
+        self._ssh_exceptions_module = ssh_exceptions_module
 
         if self._config.agent is not None:
             self._agent = self._config.agent
@@ -382,10 +413,19 @@ class SSHCommandRunner:
                 allow_agent=True,
             )
 
+        # Only the settings that differ from SshAgent's defaults are passed.
+        agent_kwargs: dict = {"port": self._config.port}
+        if self._config.backend is not None:
+            agent_kwargs["backend"] = self._config.backend
+        if self._config.known_hosts_path is not None:
+            agent_kwargs["known_hosts_path"] = self._config.known_hosts_path
+        if self._config.verify_host_keys is False:
+            agent_kwargs["verify_host_keys"] = False
+
         self._agent = ssh_agent_cls(
             host=self._config.host,
             primary_credential=credential,
-            port=self._config.port,
+            **agent_kwargs,
         )
         return
 
@@ -401,70 +441,24 @@ class SSHCommandRunner:
         if self._aspects_cmd_cls is None:
             self._ensure_agent()
 
-        base_aspects = self._config.aspects
         completion_timeout = timeout if timeout is not None else self._config.default_timeout
-
-        permissive_expected = tuple(range(0, 256))
-
-        if base_aspects is None:
-            aspects_cmd = self._aspects_cmd_cls(
-                expected_status=permissive_expected,
-                completion_timeout=completion_timeout,
-            )
-            return aspects_cmd
-
-        aspects_cmd = self._aspects_cmd_cls(
-            expected_status=permissive_expected,
-            user=getattr(base_aspects, "user", None),
-            pty_params=getattr(base_aspects, "pty_params", None),
-            action_pattern=getattr(base_aspects, "action_pattern"),
+        aspects_cmd = run_aspects(
+            base_aspects=self._config.aspects,
             completion_timeout=completion_timeout,
-            completion_interval=getattr(base_aspects, "completion_interval"),
-            connection_timeout=getattr(base_aspects, "connection_timeout"),
-            connection_interval=getattr(base_aspects, "connection_interval"),
-            inactivity_timeout=getattr(base_aspects, "inactivity_timeout"),
-            inactivity_interval=getattr(base_aspects, "inactivity_interval"),
-            monitor_delay=getattr(base_aspects, "monitor_delay"),
-            logging_pattern=getattr(base_aspects, "logging_pattern"),
-            retry_logging_interval=getattr(base_aspects, "retry_logging_interval"),
-            allowed_error_codes=getattr(base_aspects, "allowed_error_codes"),
-            allowed_connection_exceptions=getattr(base_aspects, "allowed_connection_exceptions"),
+            aspects_cmd_cls=self._aspects_cmd_cls,
         )
         return aspects_cmd
 
     def _classify_error(self, error: Exception) -> SSHErrorType:
         """
             Map an exception surfaced by SshAgent into a :class:`SSHErrorType`.
+            Both interop backends classify alike: interop's own SSH
+            exceptions (``native``) and paramiko's (``paramiko``) are
+            recognised without importing either library (see
+            :func:`ccai.sysman.common.sshrunnersupport.classify_ssh_error`).
         """
-        paramiko_module = self._paramiko_module
-        if paramiko_module is not None:
-            auth_exc = getattr(paramiko_module, "AuthenticationException", None)
-            bad_host_exc = getattr(paramiko_module, "BadHostKeyException", None)
-            ssh_exc = getattr(paramiko_module, "SSHException", None)
-            channel_exc = getattr(paramiko_module, "ChannelException", None)
-            if auth_exc is not None and isinstance(error, auth_exc):
-                return SSHErrorType.AUTH_ERROR
-            if bad_host_exc is not None and isinstance(error, bad_host_exc):
-                return SSHErrorType.HOST_KEY_ERROR
-            if channel_exc is not None and isinstance(error, channel_exc):
-                return SSHErrorType.CHANNEL_ERROR
-            if ssh_exc is not None and isinstance(error, ssh_exc):
-                return SSHErrorType.NETWORK_ERROR
-
-        if isinstance(error, socket.timeout):
-            return SSHErrorType.TIMEOUT_ERROR
-        if isinstance(error, TimeoutError):
-            return SSHErrorType.TIMEOUT_ERROR
-        if isinstance(error, socket.error):
-            return SSHErrorType.NETWORK_ERROR
-
-        error_text = str(error).lower()
-        if "host key" in error_text:
-            return SSHErrorType.HOST_KEY_ERROR
-        if "timed out" in error_text or "timeout" in error_text:
-            return SSHErrorType.TIMEOUT_ERROR
-
-        return SSHErrorType.UNKNOWN_ERROR
+        rtnval = SSHErrorType(classify_ssh_error(error))
+        return rtnval
 
     def _update_metrics(
         self,
@@ -541,41 +535,24 @@ def _channel_stdin(
         Build the text written to the exec channel: one base64 line per
         :class:`SecretArg` (read by the prelude of the command line), then
         the caller's payload (text as given, ``bytes`` as base64 text).
+        See :func:`ccai.sysman.common.sshposixcommand.posix_channel_stdin`.
 
         :param secret_values: The SecretArg elements of the argv, in order.
         :param stdin: The caller's stdin payload, or None.
 
         :returns: The channel text, or None when there is nothing to send.
     """
-    pieces: list[str] = []
-    for secret in secret_values:
-        encoded = base64.b64encode(str(secret).encode("utf-8")).decode("ascii")
-        pieces.append(encoded + "\n")
-
-    if isinstance(stdin, (bytes, bytearray)):
-        pieces.append(base64.b64encode(bytes(stdin)).decode("ascii"))
-    elif stdin is not None:
-        pieces.append(stdin)
-    elif len(pieces) == 0:
-        return None
-
-    rtnval = "".join(pieces)
+    rtnval = posix_channel_stdin(secret_values=secret_values, stdin=stdin)
     return rtnval
 
 
 def _secret_prelude(variable: str) -> str:
     """
         The shell clause that reads one base64 line from stdin into
-        ``variable`` and decodes it there.  ``read``, ``printf`` and the
-        assignments are shell builtins, so the value never appears in a
-        command line; the trailing ``x`` keeps trailing newlines of the
-        value that command substitution would otherwise strip.
+        ``variable`` and decodes it there.  See
+        :func:`ccai.sysman.common.sshposixcommand.posix_secret_prelude`.
     """
-    rtnval = (
-        "IFS= read -r {var} && "
-        "{var}=\"$(printf '%s' \"${var}\" | base64 -d && printf x)\" && "
-        "{var}=\"${{{var}%x}}\""
-    ).format(var=variable)
+    rtnval = posix_secret_prelude(variable=variable, base64_decode=GNU_BASE64_DECODE)
     return rtnval
 
 
@@ -596,42 +573,18 @@ def _build_shell_command(
         ``base64 -d |``.  Each :class:`SecretArg` element becomes a quoted
         reference to a shell variable that a prelude reads from stdin (see
         :func:`_channel_stdin`), so its value is not on the command line.
+        See :func:`ccai.sysman.common.sshposixcommand.posix_command_line`.
+
+        :raises SemanticError: When an ``env`` name is not a shell variable
+                               name (it would be put on the line unquoted).
     """
-    parts: list[str] = []
-
-    secret_count = 0
-    for arg in args:
-        if isinstance(arg, SecretArg):
-            parts.append(_secret_prelude(
-                "{}{}".format(_SECRET_VARIABLE_PREFIX, secret_count),
-            ))
-            secret_count += 1
-
-    if context.env is not None:
-        for key, value in context.env.items():
-            parts.append("export {}={}".format(key, shlex.quote(value)))
-
-    if context.cwd is not None:
-        parts.append("cd {}".format(shlex.quote(context.cwd)))
-
-    command_args = list(args)
-    if context.elevated:
-        command_args = [sudo_path, "-n"] + command_args
-
-    quoted_args: list[str] = []
-    secret_index = 0
-    for arg in command_args:
-        if isinstance(arg, SecretArg):
-            quoted_args.append('"${}{}"'.format(_SECRET_VARIABLE_PREFIX, secret_index))
-            secret_index += 1
-        else:
-            quoted_args.append(shlex.quote(arg))
-    quoted_cmd = " ".join(quoted_args)
-
-    if decode_base64_stdin:
-        quoted_cmd = "base64 -d | " + quoted_cmd
-
-    parts.append(quoted_cmd)
-
-    full_command = " && ".join(parts)
-    return full_command
+    rtnval = posix_command_line(
+        args=args,
+        env=context.env,
+        cwd=context.cwd,
+        elevated=context.elevated,
+        sudo_path=sudo_path,
+        decode_base64_stdin=decode_base64_stdin,
+        base64_decode=GNU_BASE64_DECODE,
+    )
+    return rtnval

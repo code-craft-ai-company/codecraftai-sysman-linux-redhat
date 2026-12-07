@@ -80,7 +80,7 @@ for details on local/SSH execution, reliability tracking, and aspect configurati
 ┌──────────────────┐  ┌──────────────────────┐
 │ Local (runner +  │  │ SSH (runner +        │
 │ file operator)   │  │ file operator)       │
-│ - subprocess     │  │ - paramiko / SFTP    │
+│ - subprocess     │  │ - SshAgent (interop) │
 │ - sudo elevation │  │ - reliability metrics│
 └─────────┬────────┘  └─────────┬────────────┘
           │                     │

@@ -46,7 +46,7 @@ A maintenance coordinator instantiates a command runner (local or SSH) and injec
 
 #### Acceptance Criteria
 
-1. WHEN an `SSHCommandRunner` is instantiated with `dry_run=False` THE SYSTEM SHALL lazily import the SSH dependencies (`ccai.interop.protocols.ssh.sshagent.SshAgent`, `ccai.interop.aspects.AspectsCmd`, `ccai.credentials.sshcredential.SshCredential`, `paramiko`) and construct an `SshAgent`.
+1. WHEN an `SSHCommandRunner` is instantiated with `dry_run=False` THE SYSTEM SHALL lazily import the SSH dependencies (`ccai.interop.protocols.ssh.sshagent.SshAgent`, `ccai.interop.aspects.AspectsCmd`, `ccai.credentials.sshcredential.SshCredential`, and interop's SSH exceptions module `ccai.interop.protocols.ssh.exceptions`) and construct an `SshAgent`.  paramiko is not imported by the runner: interop owns the SSH backends (`"paramiko"` or `"native"`, selected with `SSHRunnerConfig.backend`).
 2. WHEN the caller supplies a pre-built `agent` in the config THE SYSTEM SHALL use that agent and SHALL NOT construct credentials from the remaining config fields.
 3. WHEN no pre-built agent is supplied THE SYSTEM SHALL build an `SshCredential` from the config's `username`, `password`, `key_filename`, and `credential_identifier` fields (defaulting `allow_agent=True`).
 4. WHEN `host` is not provided and no pre-built agent is supplied THE SYSTEM SHALL raise `ValueError`.
@@ -54,6 +54,7 @@ A maintenance coordinator instantiates a command runner (local or SSH) and injec
 6. WHEN the SSH dependencies are not installed in the environment THE SYSTEM SHALL raise `ImportError` with an install-hint message.
 7. WHEN the runner is instantiated with `dry_run=True` THE SYSTEM SHALL NOT import SSH dependencies and SHALL NOT construct an agent.
 8. Retry-over-transient-failures and connection-keepalive policies are NOT the runner's responsibility — callers layer a `RetryAspect` or configure their own `AspectsCmd` via `SSHRunnerConfig.aspects` to shape those behaviours.
+9. WHEN `SSHRunnerConfig.backend`, `known_hosts_path` or `verify_host_keys=False` is set THE SYSTEM SHALL pass it to the `SshAgent` it builds; `backend=None` lets interop decide, and `verify_host_keys` defaults to True (unknown host keys rejected; False is an explicit opt-out).
 
 ---
 
@@ -152,6 +153,7 @@ A maintenance coordinator instantiates a command runner (local or SSH) and injec
 4. WHEN a working directory is specified THE SYSTEM SHALL prepend `cd <dir> &&` to the command.
 5. WHEN environment variables are specified THE SYSTEM SHALL prepend `export VAR=value &&` statements to the command.
 6. WHEN a timeout is specified THE SYSTEM SHALL set a channel timeout and handle timeout exceptions.
+7. WHEN an environment variable name is not a shell variable name THE SYSTEM SHALL raise `SemanticError` instead of building the command line.
 
 ---
 
@@ -190,14 +192,18 @@ The `SSHCommandRunner` captures errors into `RunResult` (with `exit_code=-1` and
 
 #### Acceptance Criteria
 
-1. WHEN an SSH operation fails with a paramiko `AuthenticationException` THE SYSTEM SHALL set `last_error_type=AUTH_ERROR` on the metrics.
-2. WHEN an SSH operation fails with a paramiko `BadHostKeyException` THE SYSTEM SHALL set `last_error_type=HOST_KEY_ERROR` on the metrics.
-3. WHEN an SSH operation fails with a paramiko `ChannelException` THE SYSTEM SHALL set `last_error_type=CHANNEL_ERROR` on the metrics.
-4. WHEN an SSH operation fails with a paramiko `SSHException` that is not one of the more-specific types THE SYSTEM SHALL set `last_error_type=NETWORK_ERROR`.
+Classification is `ccai.sysman.common.sshrunnersupport.classify_ssh_error` (sysman-common 1.5.0), so both interop SSH backends (`"paramiko"` and `"native"`) classify alike.  It looks the exception classes up in `sys.modules` and imports neither interop nor paramiko.  Order: interop's SSH exceptions, paramiko's, timeouts, other socket errors, then the message text.
+
+1. WHEN an SSH operation fails with interop's `SshAuthenticationError` or paramiko's `AuthenticationException` THE SYSTEM SHALL set `last_error_type=AUTH_ERROR` on the metrics.
+2. WHEN an SSH operation fails with interop's `SshHostKeyError` or paramiko's `BadHostKeyException` THE SYSTEM SHALL set `last_error_type=HOST_KEY_ERROR` on the metrics.
+3. WHEN an SSH operation fails with interop's `SshChannelOpenError` or paramiko's `ChannelException` THE SYSTEM SHALL set `last_error_type=CHANNEL_ERROR` on the metrics.
+4. WHEN an SSH operation fails with interop's `SshError` or a paramiko `SSHException` that is not one of the more-specific types THE SYSTEM SHALL set `last_error_type=NETWORK_ERROR`.
 5. WHEN an SSH operation fails with `socket.timeout` or `TimeoutError` THE SYSTEM SHALL set `last_error_type=TIMEOUT_ERROR` and `RunResult.timed_out=True`.
 6. WHEN an SSH operation fails with `socket.error` (non-timeout) THE SYSTEM SHALL set `last_error_type=NETWORK_ERROR`.
 7. WHEN a command execution fails over SSH with a non-zero exit status (no exception) THE SYSTEM SHALL return a `RunResult` with the actual exit code and update `failure_count` but SHALL NOT set `last_error_type`.
-8. WHEN paramiko is unavailable at classification time THE SYSTEM SHALL fall back to string-based classification (`"host key"` → `HOST_KEY_ERROR`, `"timed out"`/`"timeout"` → `TIMEOUT_ERROR`, otherwise `UNKNOWN_ERROR`).
+8. WHEN an exception matches none of the library classes (for example because neither interop's exceptions module nor paramiko is loaded) THE SYSTEM SHALL fall back to string-based classification (`"host key"` → `HOST_KEY_ERROR`, `"timed out"`/`"timeout"` → `TIMEOUT_ERROR`, otherwise `UNKNOWN_ERROR`).
+9. WHEN an SSH operation fails with interop's `SshTimeout` or paramiko's `PipeTimeout` THE SYSTEM SHALL set `last_error_type=TIMEOUT_ERROR` on the metrics.
+10. WHEN an SSH operation fails with a paramiko `SSHException` whose message mentions `known_hosts` or `host key` (a RejectPolicy "not found in known_hosts" rejection, a changed key) THE SYSTEM SHALL set `last_error_type=HOST_KEY_ERROR`, as interop's native backend does with `SshHostKeyError`.
 
 ---
 

@@ -389,37 +389,47 @@ except subprocess.TimeoutExpired as e:
 
 ### Connection Management
 
-**Connection Pool**: Maintains a single persistent SSH connection per runner instance.
+**Transport**: codecraftai-interop's `SshAgent` (interop >= 1.9.0) owns the connection,
+credentials, host key verification and the SSH backend (`"paramiko"` or `"native"`).
+The runner does not hold an SSH client and does not import paramiko.
 
-**Connection Lifecycle:**
-1. `__init__`: Calls `connect()` to establish initial connection
-2. `run()`: Checks connection health before each command
-3. `run()`: Reconnects if connection is closed
-4. `disconnect()`: Explicitly closes connection (called by coordinator or context manager)
+**Agent Lifecycle:**
+1. `__init__`: Calls `_ensure_agent()` when not in dry-run mode (lazy import of the SSH
+   dependencies, then the agent is built or the configured `agent` is used)
+2. `run()`: Hands the command line to `SshAgent.run_cmd`; connecting and reconnecting
+   are the agent's concern
 
-**Retry Logic:**
+**Retry Logic:** retries and connection timeouts come from the `AspectsCmd` in
+`SSHRunnerConfig.aspects` (or a `RetryAspect`), not from the runner.
 
 ```python
-def connect(self) -> None:
-    for attempt in range(self.config.max_connection_retries):
-        try:
-            self.client = paramiko.SSHClient()
-            self.client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            self.client.connect(
-                hostname=self.config.host,
-                port=self.config.port,
-                username=self.config.username,
-                password=self.config.password,
-                key_filename=self.config.key_filename,
-                timeout=self.config.timeout
-            )
-            self._start_keepalive()
-            return
-        except Exception as e:
-            if attempt == self.config.max_connection_retries - 1:
-                raise SSHConnectionError(...)
-            time.sleep(self.config.retry_backoff_base ** attempt)
+def _ensure_agent(self) -> None:
+    if self._agent is not None:
+        return
+    # Lazy: SshAgent, AspectsCmd, SshCredential, interop's SSH exceptions module.
+    ssh_agent_cls, aspects_cmd_cls, ssh_credential_cls, ssh_exceptions = _import_ssh_deps()
+    if self._config.agent is not None:
+        self._agent = self._config.agent
+        return
+    credential = self._config.credential or ssh_credential_cls(
+        identifier=self._config.credential_identifier, categories=["ssh"],
+        username=self._config.username, password=self._config.password,
+        keyfile=self._config.key_filename, allow_agent=True,
+    )
+    agent_kwargs = {"port": self._config.port}
+    if self._config.backend is not None:            # "paramiko" or "native"
+        agent_kwargs["backend"] = self._config.backend
+    if self._config.known_hosts_path is not None:
+        agent_kwargs["known_hosts_path"] = self._config.known_hosts_path
+    if self._config.verify_host_keys is False:      # default True: unknown keys rejected
+        agent_kwargs["verify_host_keys"] = False
+    self._agent = ssh_agent_cls(host=self._config.host,
+                                primary_credential=credential, **agent_kwargs)
 ```
+
+Each `run()` calls `self._agent.run_cmd(command_line, aspects=..., stdin=...)`; the
+command line and channel text come from `ccai.sysman.common.sshposixcommand`
+(`posix_command_line`, `posix_channel_stdin`).
 
 ### Command Execution Flow
 
@@ -540,20 +550,24 @@ this atomic write is what is dispatched (same stdin content, same elevation).
 ### SSH Error Classification
 
 ```python
+from ccai.sysman.common.sshrunnersupport import classify_ssh_error
+
 def _classify_error(self, error: Exception) -> SSHErrorType:
-    if isinstance(error, paramiko.AuthenticationException):
-        return SSHErrorType.AUTH_ERROR
-    elif isinstance(error, paramiko.SSHException) and "host key" in str(error).lower():
-        return SSHErrorType.HOST_KEY_ERROR
-    elif isinstance(error, socket.timeout):
-        return SSHErrorType.TIMEOUT_ERROR
-    elif isinstance(error, (socket.error, paramiko.SSHException)):
-        return SSHErrorType.NETWORK_ERROR
-    elif isinstance(error, paramiko.ChannelException):
-        return SSHErrorType.CHANNEL_ERROR
-    else:
-        return SSHErrorType.UNKNOWN_ERROR
+    return SSHErrorType(classify_ssh_error(error))
 ```
+
+`classify_ssh_error` (sysman-common 1.5.0) maps exceptions from both interop SSH
+backends to the shared values, looking the classes up in `sys.modules` (it imports
+neither interop nor paramiko):
+
+| Exception (native backend / paramiko backend) | `SSHErrorType` |
+|---|---|
+| `SshAuthenticationError` / `AuthenticationException` | `AUTH_ERROR` |
+| `SshHostKeyError` / `BadHostKeyException`, or `SSHException` mentioning `known_hosts` / `host key` (RejectPolicy) | `HOST_KEY_ERROR` |
+| `SshChannelOpenError` / `ChannelException` | `CHANNEL_ERROR` |
+| `SshTimeout` / `PipeTimeout`; `TimeoutError`, `socket.timeout` | `TIMEOUT_ERROR` |
+| `SshError` / other `SSHException`; other `socket.error` | `NETWORK_ERROR` |
+| Anything else | by message text: `"host key"` → `HOST_KEY_ERROR`, `"timed out"` / `"timeout"` → `TIMEOUT_ERROR`, else `UNKNOWN_ERROR` |
 
 ### Exception Types
 
@@ -617,7 +631,9 @@ source/testroots/testbase/
 - Test timeout handling with `TimeoutExpired` exception
 
 **SSHCommandRunner:**
-- Mock `paramiko.SSHClient` to verify connection parameters
+- Stub the `SshAgent` (or patch `_import_ssh_deps`) to verify connection parameters
+  and the command line; an in-process SSH test server (`sshrunnertestserver.py`) runs
+  both interop backends end to end
 - Test connection retry logic with simulated failures
 - Test command building with env, cwd, elevation
 - Test metrics tracking with various success/failure scenarios

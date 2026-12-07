@@ -5,6 +5,7 @@
 
 import base64
 import logging
+import os
 import shutil
 import socket
 import subprocess
@@ -593,4 +594,188 @@ def test_remote_shell_line_decodes_secrets_and_bytes_stdin():
     testbase.assert_equal(proc.returncode, 3)
     testbase.assert_equal(lines[0], repr([secrets[0], "plain", secrets[1], secrets[2]]))
     testbase.assert_equal(lines[1], repr(payload))
+    return
+
+
+# ----------------------------------------------------------------------
+# W12 P3: either interop SSH backend, no direct paramiko import
+# ----------------------------------------------------------------------
+def test_runner_module_does_not_import_paramiko():
+    """
+        Importing the runner and classifying an error import no paramiko:
+        interop owns the SSH backends (W12 P3).
+    """
+    program = (
+        "import sys, socket\n"
+        "from ccai.sysman.linux.redhat.runners.ssh import SSHCommandRunner, SSHRunnerConfig\n"
+        "class Agent:\n"
+        "    def run_cmd(self, command, **kwargs):\n"
+        "        raise socket.timeout()\n"
+        "runner = SSHCommandRunner(SSHRunnerConfig(agent=Agent()))\n"
+        "runner._classify_error(RuntimeError('x'))\n"
+        "print('paramiko' in sys.modules)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", program], capture_output=True, timeout=120)
+    testbase.assert_equal(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+    testbase.assert_equal(proc.stdout.decode("ascii").strip(), "False")
+    return
+
+
+def test_interop_and_paramiko_errors_are_classified_alike():
+    """
+        The exceptions of both interop backends get the same SSHErrorType.
+    """
+    from unittest import mock
+    from ccai.interop.protocols.ssh.exceptions import (
+        SshAuthenticationError,
+        SshChannelOpenError,
+        SshError,
+        SshHostKeyError,
+        SshTimeout,
+    )
+    import paramiko
+    from paramiko.buffered_pipe import PipeTimeout
+
+    runner = _make_runner(_FakeSshAgent())
+    cases = [
+        (SshAuthenticationError("denied"), SSHErrorType.AUTH_ERROR),
+        (paramiko.AuthenticationException("denied"), SSHErrorType.AUTH_ERROR),
+        (paramiko.BadAuthenticationType("denied", ["publickey"]), SSHErrorType.AUTH_ERROR),
+        (SshHostKeyError("changed"), SSHErrorType.HOST_KEY_ERROR),
+        (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), SSHErrorType.HOST_KEY_ERROR),
+        (paramiko.SSHException("Server '[h]:22' not found in known_hosts"), SSHErrorType.HOST_KEY_ERROR),
+        (SshChannelOpenError("refused"), SSHErrorType.CHANNEL_ERROR),
+        (paramiko.ChannelException(1, "refused"), SSHErrorType.CHANNEL_ERROR),
+        (SshTimeout("slow"), SSHErrorType.TIMEOUT_ERROR),
+        (PipeTimeout(), SSHErrorType.TIMEOUT_ERROR),
+        (SshError("protocol"), SSHErrorType.NETWORK_ERROR),
+        (paramiko.SSHException("Error reading SSH protocol banner"), SSHErrorType.NETWORK_ERROR),
+    ]
+    for error, expected in cases:
+        testbase.assert_equal(runner._classify_error(error), expected, repr(error))
+    return
+
+
+def test_agent_settings_are_passed_only_when_given():
+    from unittest import mock
+
+    captured = []
+
+    def fake_agent(*, host, primary_credential, **kwargs):
+        captured.append(kwargs)
+        return _FakeSshAgent()
+
+    from ccai.interop.aspects import AspectsCmd
+    from ccai.credentials.sshcredential import SshCredential
+
+    with mock.patch("ccai.sysman.linux.redhat.runners.ssh._import_ssh_deps",
+                    return_value=(fake_agent, AspectsCmd, SshCredential, None)):
+        SSHCommandRunner(SSHRunnerConfig(host="h", username="u"))
+        SSHCommandRunner(SSHRunnerConfig(host="h", username="u", backend="native", known_hosts_path="/kh",
+                                         verify_host_keys=False))
+    testbase.assert_equal(captured[0], {"port": 22})
+    testbase.assert_equal(captured[1], {"port": 22, "backend": "native", "known_hosts_path": "/kh",
+                                        "verify_host_keys": False})
+    return
+
+
+def test_environment_name_that_is_not_a_shell_name_is_refused():
+    agent = _FakeSshAgent()
+    runner = _make_runner(agent)
+    raised = None
+    try:
+        runner.run(["true"], env={"A; reboot": "1"})
+    except SemanticError as err:
+        raised = err
+    testbase.assert_true(raised is not None)
+    testbase.assert_equal(agent.calls, [])
+    return
+
+
+def _require_end_to_end():
+    if os.name != "posix" or shutil.which("base64") is None:
+        raise SkipError("The end-to-end SSH runner tests need a POSIX host with 'base64'.")
+    return
+
+
+def _e2e_runner(server, backend, **config):
+    from ccai.interop.aspects import AspectsCmd
+    from ccai.tests.sysman.linux.redhat.runners.sshrunnertestserver import LOOPBACK, TEST_PASSWORD, TEST_USERNAME
+
+    aspects = AspectsCmd(connection_timeout=20, connection_interval=0.2, inactivity_timeout=30,
+                         inactivity_interval=0.01, completion_timeout=60)
+    options = {"host": LOOPBACK, "port": server.port, "username": TEST_USERNAME, "password": TEST_PASSWORD,
+               "known_hosts_path": server.known_hosts_path, "backend": backend, "aspects": aspects}
+    options.update(config)
+    rtnval = SSHCommandRunner(SSHRunnerConfig(**options))
+    return rtnval
+
+
+def test_end_to_end_secrets_bytes_and_status_on_both_backends():
+    """
+        Through codecraftai-protocol-ssh's embedded server and interop's
+        SshAgent, on both backends: exact SecretArg argv, exact stdin bytes,
+        the exit status, raw stdout, and no secret in the exec request.
+    """
+    from ccai.tests.sysman.linux.redhat.runners.sshrunnertestserver import (
+        SSH_BACKENDS,
+        RunnerTestServer,
+        private_home,
+    )
+    _require_end_to_end()
+    program = (
+        "import os, sys; data = sys.stdin.buffer.read(); "
+        "print(repr(sys.argv[1:])); print(repr(data)); print(os.environ.get('W12')); "
+        "sys.stdout.flush(); sys.stdout.buffer.write(b'\\xff'); sys.exit(3)"
+    )
+    secrets = ["pa ss'\"$x`y`\n\n", "", "ünï"]
+    payload = b"\x00\xff\r\nbin"
+    for backend in SSH_BACKENDS:
+        with private_home():
+            with RunnerTestServer() as server:
+                runner = _e2e_runner(server, backend)
+                args = [sys.executable, "-c", program, SecretArg(secrets[0]), "plain", SecretArg(secrets[1]),
+                        SecretArg(secrets[2])]
+                result = runner.run(args, stdin=payload, env={"W12": "p3"}, capture_bytes=True)
+                exec_commands = list(server.exec_commands)
+            testbase.assert_equal(server.leftover_threads, [], backend)
+        context = "%s: %r" % (backend, result)
+        lines = result.stdout_bytes.split(b"\n")
+        testbase.assert_equal(result.exit_code, 3, context)
+        testbase.assert_equal(lines[0].decode("utf-8"), repr([secrets[0], "plain", secrets[1], secrets[2]]),
+                              context)
+        testbase.assert_equal(lines[1].decode("utf-8"), repr(payload), context)
+        testbase.assert_equal(lines[2], b"p3", context)
+        testbase.assert_equal(lines[3], b"\xff", context)
+        for secret in (secrets[0], secrets[2]):
+            testbase.assert_true(all(secret not in command for command in exec_commands), context)
+    return
+
+
+def test_end_to_end_auth_and_host_key_failures_on_both_backends():
+    from ccai.tests.sysman.linux.redhat.runners.sshrunnertestserver import (
+        SSH_BACKENDS,
+        RunnerTestServer,
+        private_home,
+    )
+    _require_end_to_end()
+    for backend in SSH_BACKENDS:
+        with private_home() as home:
+            empty_known_hosts = os.path.join(home, "known_hosts_empty")
+            open(empty_known_hosts, "w").close()
+            with RunnerTestServer() as server:
+                bad_password = _e2e_runner(server, backend, password="wrong-password")
+                auth_result = bad_password.run(["true"])
+                unknown_key = _e2e_runner(server, backend, known_hosts_path=empty_known_hosts)
+                key_result = unknown_key.run(["true"])
+                exec_commands = list(server.exec_commands)
+            testbase.assert_equal(server.leftover_threads, [], backend)
+        testbase.assert_equal(auth_result.exit_code, -1, backend)
+        testbase.assert_true("wrong-password" not in auth_result.stderr, backend)
+        testbase.assert_equal(bad_password.get_metrics().last_error_type, SSHErrorType.AUTH_ERROR,
+                              "%s: %s" % (backend, bad_password.get_metrics().last_error))
+        testbase.assert_equal(key_result.exit_code, -1, backend)
+        testbase.assert_equal(unknown_key.get_metrics().last_error_type, SSHErrorType.HOST_KEY_ERROR,
+                              "%s: %s" % (backend, unknown_key.get_metrics().last_error))
+        testbase.assert_equal(exec_commands, [], backend)
     return

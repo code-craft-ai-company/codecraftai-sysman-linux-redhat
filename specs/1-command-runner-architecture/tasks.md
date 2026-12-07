@@ -82,7 +82,8 @@ items (`[ ]`) identify remaining work.
   - _Requirements: 2, 9, 11, 15_
 
 - [x] 11. Lazy-import SSH dependencies via `_import_ssh_deps()`
-  - Imports `SshAgent`, `AspectsCmd`, `SshCredential`, `paramiko`
+  - Imports `SshAgent`, `AspectsCmd`, `SshCredential`, interop's SSH
+    exceptions module (`paramiko` no longer, W12 P3)
   - Raises `ImportError` with install hint when missing
   - _Requirements: 2.6_
 
@@ -125,7 +126,10 @@ items (`[ ]`) identify remaining work.
     `run_cmd(stdin=...)`); bytes stdin adds `base64 -d | <cmd>` and
     SecretArg elements become `"$__ccai_secret_N"` read by a prelude (W11)
   - Join parts with `&&`
-  - _Requirements: 9.3, 9.4, 9.5, 13.1, 13.2, 15_
+  - Delegates to `ccai.sysman.common.sshposixcommand` since W12 P3 (same
+    output); env names that are not shell variable names raise
+    `SemanticError`
+  - _Requirements: 9.3, 9.4, 9.5, 9.7, 13.1, 13.2, 15_
 
 - [x] 16. Implement `_aspects_for_run` builder
   - Build `AspectsCmd` with permissive expected statuses (0–255) so every
@@ -138,6 +142,8 @@ items (`[ ]`) identify remaining work.
   - Classify paramiko exceptions (auth, host key, channel, generic SSH)
   - Classify `socket.timeout`, `TimeoutError`, `socket.error`
   - String-based fallback when paramiko is unavailable
+  - Since W12 P3: `classify_ssh_error` from sysman-common, both interop
+    backends' exceptions (Requirement 12)
   - Update success/failure/timeout counts, duration stats, last error
   - _Requirements: 3, 12_
 
@@ -231,3 +237,23 @@ items (`[ ]`) identify remaining work.
   spec tree settles
   - Mechanical follow-up; the architecture doc is already referenced from
     `1-command-execution` but reverse links would help discovery
+
+## W12 P3
+
+- [x] 35. W12 P3: SSH runner on both interop backends (1.6.0, needs
+  codecraftai-sysman-common 1.5.0 and codecraftai-interop >= 1.9.0)
+  - `_import_ssh_deps` no longer imports paramiko: `SshAgent`,
+    `AspectsCmd`, interop's SSH exceptions module, `SshCredential`
+  - `_classify_error` uses
+    `ccai.sysman.common.sshrunnersupport.classify_ssh_error`: both
+    backends classify alike (paramiko `PipeTimeout` is now
+    `TIMEOUT_ERROR`, a RejectPolicy `SSHException` `HOST_KEY_ERROR`)
+  - New `SSHRunnerConfig` fields `backend`, `known_hosts_path`,
+    `verify_host_keys` (default True), passed to `SshAgent` only when set
+  - Command line / channel helpers delegate to
+    `ccai.sysman.common.sshposixcommand` (same output as before); env
+    names that are not shell variable names raise `SemanticError`
+  - Tests: `runners/test_ssh.py` (classification, agent settings, env
+    names, no paramiko import, end to end on both backends against
+    `sshrunnertestserver.py`)
+  - _Requirements: 2.1, 2.9, 9.7, 12_
