@@ -14,7 +14,7 @@
 #   - Aspect chain composition matching LocalCommandRunner's behaviour
 #
 # Callers use the same ICommandRunner surface regardless of transport, and
-# either interop SSH backend ("paramiko" or "native") works: the command line
+# every interop SSH backend works ("native"; "paramiko" with interop 1.x): the command line
 # and channel text come from ccai.sysman.common.sshposixcommand, the error
 # classification from ccai.sysman.common.sshrunnersupport (W12 P3).
 
@@ -129,10 +129,11 @@ class SSHRunnerConfig:
         :param sudo_path: Path to sudo used for elevation on the remote host.
         :param default_timeout: Default completion timeout (seconds) when
                                 the caller does not supply one.
-        :param backend: The interop SSH backend, ``"paramiko"`` or
-                        ``"native"``; None lets interop decide (the
-                        credential's ``ssh_backend``, ``CCAI_SSH_BACKEND``,
-                        then ``"paramiko"``).
+        :param backend: The interop SSH backend: ``"native"``, or
+                        ``"paramiko"`` with interop 1.x (interop 2.0 removed
+                        it); None lets interop decide (the credential's
+                        ``ssh_backend``, ``CCAI_SSH_BACKEND``, then the
+                        default: ``"native"`` since interop 1.10.0).
         :param known_hosts_path: A known_hosts file loaded in addition to the
                                  system one.
         :param verify_host_keys: True (the default) rejects unknown host
@@ -457,9 +458,9 @@ class SSHCommandRunner:
     def _classify_error(self, error: Exception) -> SSHErrorType:
         """
             Map an exception surfaced by SshAgent into a :class:`SSHErrorType`.
-            Both interop backends classify alike: interop's own SSH
-            exceptions (``native``) and paramiko's (``paramiko``) are
-            recognised without importing either library (see
+            interop's own SSH exceptions (``native``) and, with interop
+            1.x, paramiko's (``paramiko``) are recognised alike without
+            importing either library (see
             :func:`ccai.sysman.common.sshrunnersupport.classify_ssh_error`).
         """
         rtnval = SSHErrorType(classify_ssh_error(error))
