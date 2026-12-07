@@ -633,24 +633,30 @@ def test_interop_and_paramiko_errors_are_classified_alike():
         SshHostKeyError,
         SshTimeout,
     )
-    import paramiko
-    from paramiko.buffered_pipe import PipeTimeout
+    # paramiko's exceptions are checked while an interop 1.x with the
+    # paramiko backend is installed; interop 2.0 removed paramiko (W12 P4).
+    paramiko = _installed_paramiko()
 
     runner = _make_runner(_FakeSshAgent())
     cases = [
         (SshAuthenticationError("denied"), SSHErrorType.AUTH_ERROR),
-        (paramiko.AuthenticationException("denied"), SSHErrorType.AUTH_ERROR),
-        (paramiko.BadAuthenticationType("denied", ["publickey"]), SSHErrorType.AUTH_ERROR),
         (SshHostKeyError("changed"), SSHErrorType.HOST_KEY_ERROR),
-        (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), SSHErrorType.HOST_KEY_ERROR),
-        (paramiko.SSHException("Server '[h]:22' not found in known_hosts"), SSHErrorType.HOST_KEY_ERROR),
         (SshChannelOpenError("refused"), SSHErrorType.CHANNEL_ERROR),
-        (paramiko.ChannelException(1, "refused"), SSHErrorType.CHANNEL_ERROR),
         (SshTimeout("slow"), SSHErrorType.TIMEOUT_ERROR),
-        (PipeTimeout(), SSHErrorType.TIMEOUT_ERROR),
         (SshError("protocol"), SSHErrorType.NETWORK_ERROR),
-        (paramiko.SSHException("Error reading SSH protocol banner"), SSHErrorType.NETWORK_ERROR),
     ]
+    if paramiko is not None:
+        from paramiko.buffered_pipe import PipeTimeout
+
+        cases.extend([
+            (paramiko.AuthenticationException("denied"), SSHErrorType.AUTH_ERROR),
+            (paramiko.BadAuthenticationType("denied", ["publickey"]), SSHErrorType.AUTH_ERROR),
+            (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), SSHErrorType.HOST_KEY_ERROR),
+            (paramiko.SSHException("Server '[h]:22' not found in known_hosts"), SSHErrorType.HOST_KEY_ERROR),
+            (paramiko.ChannelException(1, "refused"), SSHErrorType.CHANNEL_ERROR),
+            (PipeTimeout(), SSHErrorType.TIMEOUT_ERROR),
+            (paramiko.SSHException("Error reading SSH protocol banner"), SSHErrorType.NETWORK_ERROR),
+        ])
     for error, expected in cases:
         testbase.assert_equal(runner._classify_error(error), expected, repr(error))
     return
@@ -817,3 +823,17 @@ def test_end_to_end_command_reading_stdin_without_stdin_ends_on_both_backends():
         testbase.assert_equal(result.stdout.strip(), "0", backend)
         testbase.assert_false(result.timed_out, backend)
     return
+
+
+def _installed_paramiko():
+    """
+        :returns: The paramiko module when it is installed (interop 1.x
+                  brings it), otherwise None (interop 2.0 removed it).
+    """
+    import importlib
+    import importlib.util
+
+    rtnval = None
+    if importlib.util.find_spec("paramiko") is not None:
+        rtnval = importlib.import_module("paramiko")
+    return rtnval
