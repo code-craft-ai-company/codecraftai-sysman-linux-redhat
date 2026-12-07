@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-sysman-linux-redhat"
-version = "1.5.0"
+version = "1.6.0"
 description = "System management package for automating the maintenance of software configurations on Red Hat Linux systems."
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -20,12 +20,12 @@ classifiers = [
 requires-python = ">=3.10,<4.0"
 dependencies = [
     "codecraftai-this-app>=1.0.0,<2.0.0",
-    "codecraftai-sysman-common>=1.0.0,<2.0.0",
+    "codecraftai-sysman-common>=1.5.0,<2.0.0",
     "codecraftai-arcli>=1.0.0,<2.0.0",
     "codecraftai-foundations>=1.4.0,<2.0.0",
     "codecraftai-credentials>=1.0.0,<2.0.0",
     "codecraftai-dataprofiles>=1.0.0,<2.0.0",
-    "codecraftai-interop>=1.7.0,<2.0.0",
+    "codecraftai-interop>=1.9.0,<2.0.0",
 ]
 
 [project.urls]
