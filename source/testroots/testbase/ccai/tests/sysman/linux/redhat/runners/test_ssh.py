@@ -779,3 +779,41 @@ def test_end_to_end_auth_and_host_key_failures_on_both_backends():
                               "%s: %s" % (backend, unknown_key.get_metrics().last_error))
         testbase.assert_equal(exec_commands, [], backend)
     return
+
+
+# ----------------------------------------------------------------------
+# D69: a command without stdin reads /dev/null
+# ----------------------------------------------------------------------
+def test_command_without_stdin_reads_devnull_and_with_stdin_does_not():
+    agent = _FakeSshAgent()
+    runner = _make_runner(agent)
+    runner.run(["cat"])
+    runner.run(["cat"], stdin="x")
+    runner.run(["tool", SecretArg("s")])
+    testbase.assert_true(agent.calls[0]["command"].endswith("cat < /dev/null"))
+    testbase.assert_true("/dev/null" not in agent.calls[1]["command"])
+    testbase.assert_true("/dev/null" not in agent.calls[2]["command"])
+    return
+
+
+def test_end_to_end_command_reading_stdin_without_stdin_ends_on_both_backends():
+    """
+        Before D69 a command that reads stdin, run without stdin, waited for
+        interop's inactivity timeout; now it gets end-of-file at once.
+    """
+    from ccai.tests.sysman.linux.redhat.runners.sshrunnertestserver import (
+        SSH_BACKENDS,
+        RunnerTestServer,
+        private_home,
+    )
+    _require_end_to_end()
+    program = "import sys; print(len(sys.stdin.buffer.read()))"
+    for backend in SSH_BACKENDS:
+        with private_home():
+            with RunnerTestServer() as server:
+                result = _e2e_runner(server, backend).run([sys.executable, "-c", program])
+            testbase.assert_equal(server.leftover_threads, [], backend)
+        testbase.assert_equal(result.exit_code, 0, "%s: %r" % (backend, result))
+        testbase.assert_equal(result.stdout.strip(), "0", backend)
+        testbase.assert_false(result.timed_out, backend)
+    return

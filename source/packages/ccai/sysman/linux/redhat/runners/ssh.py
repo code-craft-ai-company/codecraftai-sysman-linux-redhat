@@ -304,24 +304,29 @@ class SSHCommandRunner:
         binary_stdin = isinstance(stdin, (bytes, bytearray))
         secret_values = [arg for arg in context.args if isinstance(arg, SecretArg)]
 
+        # The stdin payload (file contents, keys, passwords) goes to the exec
+        # channel, never into the remote command line where the target's
+        # process list and shell auditing would show it.  When there is
+        # nothing to send, the command reads /dev/null (D69): SshAgent leaves
+        # the channel's stdin open, and a command reading it would wait for
+        # the inactivity timeout.
+        channel_text = _channel_stdin(
+            secret_values=secret_values,
+            stdin=stdin,
+        )
+
         command_line = _build_shell_command(
             args=context.args,
             context=context,
             sudo_path=self._config.sudo_path,
             decode_base64_stdin=binary_stdin,
+            stdin_from_devnull=channel_text is None,
         )
 
         aspects_cmd = self._aspects_for_run(timeout=context.timeout)
 
-        # The stdin payload (file contents, keys, passwords) goes to the exec
-        # channel, never into the remote command line where the target's
-        # process list and shell auditing would show it.  It is only passed
-        # when there is something to send, so agents without the stdin
-        # keyword still run plain commands.
-        channel_text = _channel_stdin(
-            secret_values=secret_values,
-            stdin=stdin,
-        )
+        # The channel text is only passed when there is something to send, so
+        # agents without the stdin keyword still run plain commands.
         run_kwargs: dict = {"aspects": aspects_cmd}
         if channel_text is not None:
             run_kwargs["stdin"] = channel_text
@@ -562,6 +567,7 @@ def _build_shell_command(
     context: ExecutionContext,
     sudo_path: str,
     decode_base64_stdin: bool = False,
+    stdin_from_devnull: bool = False,
 ) -> str:
     """
         Build the shell command line dispatched to :meth:`SshAgent.run_cmd`.
@@ -573,6 +579,8 @@ def _build_shell_command(
         ``base64 -d |``.  Each :class:`SecretArg` element becomes a quoted
         reference to a shell variable that a prelude reads from stdin (see
         :func:`_channel_stdin`), so its value is not on the command line.
+        With ``stdin_from_devnull`` (no channel text to send) the command
+        reads ``/dev/null``, so it gets end-of-file at once.
         See :func:`ccai.sysman.common.sshposixcommand.posix_command_line`.
 
         :raises SemanticError: When an ``env`` name is not a shell variable
@@ -586,5 +594,6 @@ def _build_shell_command(
         sudo_path=sudo_path,
         decode_base64_stdin=decode_base64_stdin,
         base64_decode=GNU_BASE64_DECODE,
+        stdin_from_devnull=stdin_from_devnull,
     )
     return rtnval

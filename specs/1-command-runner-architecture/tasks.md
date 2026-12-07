@@ -257,3 +257,9 @@ items (`[ ]`) identify remaining work.
     names, no paramiko import, end to end on both backends against
     `sshrunnertestserver.py`)
   - _Requirements: 2.1, 2.9, 9.7, 12_
+
+## D69
+
+- [x] 36. `SSHCommandRunner`: a command run without stdin (and without `SecretArg` values) reads `/dev/null`, so it
+  gets end-of-file at once instead of waiting on the exec channel that `SshAgent` leaves open (until interop's
+  inactivity timeout). Tests: `runners/test_ssh.py` D69 section (unit and end to end on both backends).
